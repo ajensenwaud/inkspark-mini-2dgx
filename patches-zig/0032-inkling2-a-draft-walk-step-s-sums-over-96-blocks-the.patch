@@ -1,0 +1,259 @@
+From 5435e18a3619f704eeb50264b61cb6dc1d7b3476 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:02:02 +1100
+Subject: [PATCH 32/37] inkling2: a draft walk step's sums over 96 blocks, then
+ its gates
+
+---
+ zig/kernels/cuda/inkling2/dspark_many.cuh     | 44 +++++++++++++++++++
+ zig/src/families/inkling2/dspark_many.zig     |  2 +-
+ zig/src/families/inkling2/dspark_ops.zig      | 21 +++++++++
+ zig/src/families/inkling2/dspark_run.zig      |  7 +--
+ zig/tests/cuda/contract_inkling2_dspark.zig   |  6 ++-
+ .../cuda/contract_inkling2_dspark_head.zig    | 15 +++++--
+ 6 files changed, 86 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/dspark_many.cuh b/zig/kernels/cuda/inkling2/dspark_many.cuh
+index a2c5dd825..83b5ce8c2 100644
+--- a/zig/kernels/cuda/inkling2/dspark_many.cuh
++++ b/zig/kernels/cuda/inkling2/dspark_many.cuh
+@@ -306,3 +306,47 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ink2_dsp_pick_many(const f
+         reinterpret_cast<int*>(picks)[blockIdx.x * 4 + 1] = (bi == 0x7fffffff ? 0 : bi) + base;
+     }
+ }
++
++// tf_ink2_dsp_rnn_many's raw sums over many blocks (8 outputs a block, blockIdx.y a stream): the same warp sums to raw.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_rnn_dots(const float* __restrict__ ctx, long long cstride,
++                                                                       const uint16_t* __restrict__ W, const uint16_t* __restrict__ w1,
++                                                                       const int* __restrict__ walk, int T, int j,
++                                                                       const uint16_t* __restrict__ state, float* __restrict__ raw,
++                                                                       int R, int C) {
++    using namespace ink2d;
++    __shared__ float in[512];
++    const int c = threadIdx.x, lane = c & 31, o = blockIdx.x * (blockDim.x >> 5) + (c >> 5);
++    ctx += blockIdx.y * cstride;
++    walk += blockIdx.y * T;
++    state += blockIdx.y * R;
++    raw += blockIdx.y * 3 * R;
++    const size_t prev = static_cast<size_t>(walk[j]);
++    for (int i = c; i < R; i += blockDim.x) {
++        in[i] = bf(state[i]);
++        in[R + i] = bf(w1[prev * R + i]);
++    }
++    __syncthreads();
++    if (o >= 3 * R) return;
++    const int ld = 2 * R + 2 * C;
++    float s = 0.0f;
++    for (int k = lane; k < 2 * R; k += 32) s += bf(W[static_cast<size_t>(o) * ld + k]) * in[k];
++    s = warpSum(s);
++    if (lane == 0) raw[o] = s + ctx[o];
++}
++
++// tf_ink2_dsp_rnn_many's gates on the dots' raw sums (a block a stream, R threads): the state in place, the latent.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_rnn_gate(const float* __restrict__ raw, uint16_t* __restrict__ state,
++                                                                       uint16_t* __restrict__ latent, int R) {
++    using namespace ink2d;
++    const int c = threadIdx.x;
++    raw += blockIdx.x * 3 * R;
++    state += blockIdx.x * R;
++    latent += blockIdx.x * R;
++    const float x = bf(state[c]);
++    const float gate = bfr(1.0f / (1.0f + expf(-bfr(raw[c]))));
++    const float cand = bfr(tanhf(bfr(raw[R + c])));
++    const float keep = bfr(gate * x);
++    const float upd = bfr(bfr(1.0f - gate) * cand);
++    state[c] = tobf(keep + upd);
++    latent[c] = tobf(tanhf(bfr(raw[2 * R + c])));
++}
+diff --git a/zig/src/families/inkling2/dspark_many.zig b/zig/src/families/inkling2/dspark_many.zig
+index bac13da27..eaf30cbbf 100644
+--- a/zig/src/families/inkling2/dspark_many.zig
++++ b/zig/src/families/inkling2/dspark_many.zig
+@@ -209,7 +209,7 @@ fn blocks(dr: *drun.Drafter, m: *fw.Modules, s: cuda.Stream, ex: fw.Exchange, t:
+     try dk.ctxMany(&dr.k, s, dr.x + h * 2, T * h, tab, dr.w.rnn, dr.w.rnn_bias, dr.mctx, S, T - 1, h, R);
+     try dr.d.check(dr.d.api.cuMemsetD8Async(dr.state, 0, S * R * 2, s.handle), "cuMemsetD8Async");
+     for (0..steps) |st| {
+-        try dk.rnnMany(&dr.k, s, dr.mctx + st * 3 * R * 4, (T - 1) * 3 * R, dr.w.rnn, dr.w.w1, walk, T, st, dr.state, dr.latent, S, R, h);
++        try dk.rnnSplit(&dr.k, s, dr.mctx + st * 3 * R * 4, (T - 1) * 3 * R, dr.w.rnn, dr.w.w1, walk, T, st, dr.state, dr.latent, dr.raw, S, R, h);
+         try dk.vocabRows(&dr.k, s, dr.base + (1 + st) * dr.nv * 2, T * dr.nv, dr.latent, dr.fold, dr.fbias, dr.cap, dr.valid, dr.nv, S, dr.scores);
+         if (dr.keep_logits != 0 and S == 1) try dr.copy(s, dr.keep_logits + st * dr.nv * 4, dr.scores, dr.nv * 4);
+         const own = dr.picks + dr.rank * S * 16;
+diff --git a/zig/src/families/inkling2/dspark_ops.zig b/zig/src/families/inkling2/dspark_ops.zig
+index 5deca7c9f..d1884574c 100644
+--- a/zig/src/families/inkling2/dspark_ops.zig
++++ b/zig/src/families/inkling2/dspark_ops.zig
+@@ -81,6 +81,8 @@ pub const Kernels = struct {
+                 .merge = try mod.function("tf_ink2_dsp_merge_many"),
+                 .ctx = try mod.function("tf_ink2_dsp_ctx_many"),
+                 .rnn = try mod.function("tf_ink2_dsp_rnn_many"),
++                .rnn_dots = try mod.function("tf_ink2_dsp_rnn_dots"),
++                .rnn_gate = try mod.function("tf_ink2_dsp_rnn_gate"),
+                 .pick = try mod.function("tf_ink2_dsp_pick_many"),
+             },
+         };
+@@ -233,6 +235,8 @@ pub const Many = struct {
+     merge: cuda.Function,
+     ctx: cuda.Function,
+     rnn: cuda.Function,
++    rnn_dots: cuda.Function,
++    rnn_gate: cuda.Function,
+     pick: cuda.Function,
+ };
+ 
+@@ -317,3 +321,20 @@ test "dspark ops: argument structs keep dspark.cu's layouts; chunks by absolute
+     try std.testing.expectEqual(@as(usize, 1), chunks(0, 1023));
+     try std.testing.expectEqual(@as(usize, 2), chunks(1000, 1030));
+ }
++
++/// rnnMany's step as two launches: the raw sums over 3r / 8 blocks a stream into `raw` (fp32 [n][3r]), then the gates.
++pub fn rnnSplit(k: *const Kernels, s: cuda.Stream, cx: u64, cstride: usize, w: u64, w1: u64, walk: u64, t: usize, j: usize, state: u64, latent: u64, raw: u64, n: usize, r: usize, c: usize) !void {
++    var a: cuda.Args = .{};
++    a.add(cx);
++    a.add(@as(i64, @intCast(cstride)));
++    for ([_]u64{ w, w1, walk }) |v| a.add(v);
++    for ([_]usize{ t, j }) |v| a.add(int(v));
++    a.add(state);
++    a.add(raw);
++    for ([_]usize{ r, c }) |v| a.add(int(v));
++    try go(k.many.rnn_dots, s, .{ .x = @intCast((3 * r + 7) / 8), .y = @intCast(n) }, 256, &a);
++    var b: cuda.Args = .{};
++    for ([_]u64{ raw, state, latent }) |v| b.add(v);
++    b.add(int(r));
++    try go(k.many.rnn_gate, s, .{ .x = @intCast(n) }, @intCast(r), &b);
++}
+diff --git a/zig/src/families/inkling2/dspark_run.zig b/zig/src/families/inkling2/dspark_run.zig
+index b730579a0..c1ae0b599 100644
+--- a/zig/src/families/inkling2/dspark_run.zig
++++ b/zig/src/families/inkling2/dspark_run.zig
+@@ -103,6 +103,7 @@ pub const Drafter = struct {
+     scores: u64 = 0, // fp32 [streams][nv]
+     picks: u64 = 0, // every rank's (value, id), padded to 16 bytes so the RoCE gather takes it
+     walk: u64 = 0, // int32 [streams][T]: each block's anchor, then each step's pick
++    raw: u64 = 0, // fp32 [streams][3 rank]: a walk step's raw sums (dk.rnnSplit)
+     ids: u64 = 0,
+     mixed: u64 = 0, // bf16 [ctx_rows][hidden]
+     ckv: u64 = 0, // bf16 [ctx_rows][2 kv * 128]
+@@ -129,7 +130,7 @@ pub const Drafter = struct {
+         for (w.layers[0..w.c.layers]) |l| part = @max(part, dr.lane.partBytes(ctx_rows, l.kv));
+         const R: usize = w.c.rank;
+         const qkvw = (dr.hq + 2 * dr.hk) * 128;
+-        const sizes = [_]usize{ part, dr.nv * R * 2, dr.nv * 2, TS * h * 2, TS * h * 2, TS * qkvw * 2, TS * dr.hq * 128 * 2, TS * dr.hq * 128 * 2, TS * 2 * dr.inter * 2, TS * dr.inter * 2, dr.world * TS * h * 4, dk.chunks(0, capacity) * T * dr.hq * 128 * 4, dk.chunks(0, capacity) * T * dr.hq * 8, TS * dr.nv * 2, TS * 3 * R * 4, max_streams * R * 2, max_streams * R * 2, max_streams * dr.nv * 4, dr.world * max_streams * 16, TS * 4, TS * 4, ctx_rows * h * 2, ctx_rows * 2 * dr.hk * 128 * 2, (T - 1) * h * 2 };
++        const sizes = [_]usize{ part, dr.nv * R * 2, dr.nv * 2, TS * h * 2, TS * h * 2, TS * qkvw * 2, TS * dr.hq * 128 * 2, TS * dr.hq * 128 * 2, TS * 2 * dr.inter * 2, TS * dr.inter * 2, dr.world * TS * h * 4, dk.chunks(0, capacity) * T * dr.hq * 128 * 4, dk.chunks(0, capacity) * T * dr.hq * 8, TS * dr.nv * 2, TS * 3 * R * 4, max_streams * R * 2, max_streams * R * 2, max_streams * dr.nv * 4, dr.world * max_streams * 16, TS * 4, TS * 4, ctx_rows * h * 2, ctx_rows * 2 * dr.hk * 128 * 2, (T - 1) * h * 2, max_streams * 3 * R * 4 };
+         var ptrs: [sizes.len]u64 = undefined;
+         for (sizes, &ptrs) |n, *p| {
+             var b = try Buf.alloc(d, @max(n, 256));
+@@ -138,7 +139,7 @@ pub const Drafter = struct {
+             try dr.bufs.append(gpa, b);
+             p.* = b.ptr;
+         }
+-        inline for (.{ "part", "fold", "fbias", "resid", "x", "qkv", "q", "att", "gu", "act", "gath", "po", "pml", "base", "mctx", "state", "latent", "scores", "picks", "walk", "ids", "mixed", "ckv", "masks" }, 0..) |name, i| @field(dr, name) = ptrs[i];
++        inline for (.{ "part", "fold", "fbias", "resid", "x", "qkv", "q", "att", "gu", "act", "gath", "po", "pml", "base", "mctx", "state", "latent", "scores", "picks", "walk", "ids", "mixed", "ckv", "masks", "raw" }, 0..) |name, i| @field(dr, name) = ptrs[i];
+         for (0..T - 1) |r| try dr.copy(s, dr.masks + r * h * 2, dr.w.mask, h * 2);
+         try dr.foldHead(m, s, t);
+         return dr;
+@@ -283,7 +284,7 @@ pub const Drafter = struct {
+         try dr.d.check(dr.d.api.cuMemsetD8Async(dr.state, 0, S * R * 2, s.handle), "cuMemsetD8Async");
+         // walks step by step: all streams' logits in one launch, picks gathered once (extra steps' picks go unread)
+         for (0..most) |st| {
+-            for (0..S) |j| try dk.rnn(&dr.k, s, dr.mctx + (j * (T - 1) + st) * 3 * R * 4, dr.w.rnn, dr.w.w1, dr.walk + j * T * 4, st, dr.state + j * R * 2, dr.latent + j * R * 2, R, h);
++            try dk.rnnSplit(&dr.k, s, dr.mctx + st * 3 * R * 4, (T - 1) * 3 * R, dr.w.rnn, dr.w.w1, dr.walk, T, st, dr.state, dr.latent, dr.raw, S, R, h);
+             try dk.vocabRows(&dr.k, s, dr.base + (1 + st) * dr.nv * 2, T * dr.nv, dr.latent, dr.fold, dr.fbias, dr.cap, dr.valid, dr.nv, S, dr.scores);
+             if (dr.keep_logits != 0 and S == 1) try dr.copy(s, dr.keep_logits + st * dr.nv * 4, dr.scores, dr.nv * 4);
+             for (bs, 0..) |b, j| {
+diff --git a/zig/tests/cuda/contract_inkling2_dspark.zig b/zig/tests/cuda/contract_inkling2_dspark.zig
+index 4d6b31278..68f0ce573 100644
+--- a/zig/tests/cuda/contract_inkling2_dspark.zig
++++ b/zig/tests/cuda/contract_inkling2_dspark.zig
+@@ -30,6 +30,7 @@ pub const Set = struct {
+     attms: [2]attn.Attend = undefined,
+     ctxms: [2]ref.Gated(head.Ctx) = undefined,
+     rnnms: [2]ref.Gated(head.Rnn) = undefined,
++    rnnss: [2]ref.Gated(head.Rnn) = undefined, // the step as dots + gates (both passes launch it so)
+     top1ms: [2]opsref.Checked(pick.Top1) = undefined,
+     racems: [2]opsref.Checked(pick.Race) = undefined,
+ 
+@@ -52,6 +53,7 @@ pub const Set = struct {
+         for (&set.attms, 0..) |*x, i| x.* = .{ .rig = rig, .k = k, .late = i == 1, .many = true };
+         for (&set.ctxms, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .early = i == 1, .many = true } };
+         for (&set.rnnms, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .late = i == 1, .many = true } };
++        for (&set.rnnss, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .late = i == 1, .split = true } };
+         for (&set.top1ms, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = undefined, .short = i == 1, .many = k } };
+         for (&set.racems, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = undefined, .late = i == 1, .many = k } };
+         for (&set.mixes) |*x| try list.append(a, x.kernel());
+@@ -64,7 +66,7 @@ pub const Set = struct {
+         for (&set.rnns) |*x| try list.append(a, x.kernel());
+         for (&set.vocabs) |*x| try list.append(a, x.kernel());
+         for (&set.picks) |*x| try list.append(a, x.kernel());
+-        inline for (.{ "qkms", "attms", "ctxms", "rnnms", "top1ms", "racems" }) |f| for (&@field(set, f)) |*x| try list.append(a, x.kernel());
++        inline for (.{ "qkms", "attms", "ctxms", "rnnms", "rnnss", "top1ms", "racems" }) |f| for (&@field(set, f)) |*x| try list.append(a, x.kernel());
+     }
+ 
+     pub fn deinit(set: *Set) void {
+@@ -78,7 +80,7 @@ pub const Set = struct {
+         for (&set.rnns) |*x| x.deinit();
+         for (&set.vocabs) |*x| x.deinit();
+         for (&set.picks) |*x| x.deinit();
+-        inline for (.{ "qkms", "attms", "ctxms", "rnnms", "top1ms", "racems" }) |f| for (&@field(set, f)) |*x| x.deinit();
++        inline for (.{ "qkms", "attms", "ctxms", "rnnms", "rnnss", "top1ms", "racems" }) |f| for (&@field(set, f)) |*x| x.deinit();
+         set.k.unload();
+     }
+ };
+diff --git a/zig/tests/cuda/contract_inkling2_dspark_head.zig b/zig/tests/cuda/contract_inkling2_dspark_head.zig
+index fe1ae4628..ee7c12cbc 100644
+--- a/zig/tests/cuda/contract_inkling2_dspark_head.zig
++++ b/zig/tests/cuda/contract_inkling2_dspark_head.zig
+@@ -184,11 +184,12 @@ fn rnnDepth(_: c.Shape) usize {
+ }
+ 
+ /// Steps (one launch each, the state carried) x R x 2R: one step (gate 4's exact sums), a block's 7.
+-pub fn rnnSpec(late: bool, many: bool) c.Spec {
++pub fn rnnSpec(late: bool, many: bool, split: bool) c.Spec {
+     const served = &[_]c.Shape{ .{ .rows = 1, .n = R, .k = 2 * R }, .{ .rows = 7, .n = R, .k = 2 * R } };
+     const one = if (late) "inkling2 dspark control: the recurrence reads the walk one pick late" else "inkling2 dspark tf_ink2_dsp_rnn (a GRU-style step at the bf16 points)";
+     const batched = if (late) "inkling2 dspark control: tf_ink2_dsp_rnn_many reads the walk one pick late" else "inkling2 dspark tf_ink2_dsp_rnn_many (a stream's step, a block a stream)";
+-    const name = if (many) batched else one;
++    const parted = if (late) "inkling2 dspark control: tf_ink2_dsp_rnn_dots reads the walk one pick late" else "inkling2 dspark tf_ink2_dsp_rnn_dots + _gate (a step's sums over 96 blocks, then the gates)";
++    const name = if (split) parted else if (many) batched else one;
+     return .{ .name = name, .accum = .f32, .depth = rnnDepth, .out = .bf16, .in_place = true, .served = served, .sums = .{} };
+ }
+ 
+@@ -199,6 +200,9 @@ pub const Rnn = struct {
+     late: bool = false,
+     /// tf_ink2_dsp_rnn_many: one stream a launch, as the batched pass launches it
+     many: bool = false,
++    /// tf_ink2_dsp_rnn_dots then tf_ink2_dsp_rnn_gate (dk.rnnSplit, as both passes launch a step), raw sums in `raw`
++    split: bool = false,
++    raw: u64 = 0,
+     shape: c.Shape = undefined,
+     ctx: []f32 = &.{},
+     w: []u16 = &.{},
+@@ -212,7 +216,7 @@ pub const Rnn = struct {
+     pub const sums = {};
+ 
+     pub fn spec(self: *const Rnn) c.Spec {
+-        return rnnSpec(self.late, self.many);
++        return rnnSpec(self.late, self.many, self.split);
+     }
+ 
+     pub fn control(self: *const Rnn) ?g.Gate {
+@@ -260,12 +264,17 @@ pub const Rnn = struct {
+         self.in = .{ try ref.input(rig, self.ctx), try ref.input(rig, self.w), try ref.input(rig, self.w1), try ref.input(rig, self.walk) };
+         self.st = try rig.output(R * 2);
+         self.out = try rig.output(steps * R * 2);
++        if (self.split) self.raw = try rig.scratch(3 * R * 4);
+         return true;
+     }
+ 
+     pub fn run(self: *Rnn, rig: *rig_.Rig) !void {
+         try ref.restore(rig, self.st, std.mem.sliceAsBytes(self.state)); // read and written in place: every run the same pass
+         const walk = self.in[3] + @as(u64, @intFromBool(self.late)) * 4;
++        if (self.split) {
++            for (0..self.shape.rows) |j| try dk.rnnSplit(self.kern, rig.s, self.in[0] + j * 3 * R * 4, 0, self.in[1], self.in[2], walk, 0, j, self.st, self.out + j * R * 2, self.raw, 1, R, hidden);
++            return;
++        }
+         if (self.many) {
+             for (0..self.shape.rows) |j| try dk.rnnMany(self.kern, rig.s, self.in[0] + j * 3 * R * 4, 0, self.in[1], self.in[2], walk, 0, j, self.st, self.out + j * R * 2, 1, R, hidden);
+             return;
+-- 
+2.53.0
+

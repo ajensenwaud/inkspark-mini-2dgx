@@ -1,0 +1,217 @@
+From 45f46ff49656f099a5af74272c8a67617a99de06 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:11:07 +1100
+Subject: [PATCH 34/37] inkling2: router picks with a warp a row
+
+---
+ zig/kernels/cuda/inkling2/rows.cu             | 42 +++++++++++++++++++
+ .../core/contract/inkling2_ops_records.zig    |  1 +
+ .../contract/measurements/pending_133.zig     |  1 +
+ zig/src/families/inkling2/forward.zig         |  2 +-
+ zig/src/families/inkling2/ops.zig             | 12 ++++++
+ zig/tests/cuda/contract_inkling2_ops.zig      |  4 +-
+ .../cuda/contract_inkling2_ops_route.zig      | 15 +++++--
+ 7 files changed, 72 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/rows.cu b/zig/kernels/cuda/inkling2/rows.cu
+index cb29302c0..128b3c44f 100644
+--- a/zig/kernels/cuda/inkling2/rows.cu
++++ b/zig/kernels/cuda/inkling2/rows.cu
+@@ -81,3 +81,45 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_prompt_tail(const float
+         tf_exl3_store(y, static_cast<uint64_t>(row) * n + c, __fmul_rn(v[q], __fmul_rn(__half2float(svh[c]), 0.125f)), y_f32);
+     }
+ }
++
++// tf_ink2_topk's picks and weights with a warp a row (E <= 512): its order (larger value, then lower id), so its bits.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_topk_warp(const float* __restrict__ scores, const float* __restrict__ bias,
++                                                                    int* __restrict__ pick, float* __restrict__ wts, int rows,
++                                                                    int E, int K, float scale) {
++    constexpr int kPer = 16;
++    const int lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    if (row >= rows) return;
++    const float* sc = scores + static_cast<size_t>(row) * E;
++    float sel[kPer];
++#pragma unroll
++    for (int i = 0; i < kPer; ++i) {
++        const int e = lane + 32 * i;
++        sel[i] = e < E ? sc[e] + bias[e] : -INFINITY;
++    }
++    int mine = 0;      // lane k: pick k's id
++    float val = 0.0f;  // and its score
++    for (int k = 0; k < K; ++k) {
++        float v = -INFINITY;
++        int id = 0x7fffffff;
++#pragma unroll
++        for (int i = 0; i < kPer; ++i) {
++            const int e = lane + 32 * i;
++            if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
++        }
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, id, o);
++            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
++        }
++#pragma unroll
++        for (int i = 0; i < kPer; ++i)
++            if (lane + 32 * i == id) sel[i] = -INFINITY;
++        if (lane == k) { mine = id; val = sc[id]; }
++    }
++    float t = 0.0f;
++    for (int k = 0; k < K; ++k) t += __shfl_sync(0xffffffffu, val, k);
++    if (lane < K) {
++        pick[static_cast<size_t>(row) * K + lane] = mine;
++        wts[static_cast<size_t>(row) * K + lane] = val / (t + 1e-20f) * scale;
++    }
++}
+diff --git a/zig/src/core/contract/inkling2_ops_records.zig b/zig/src/core/contract/inkling2_ops_records.zig
+index e5ce0103f..a42bd6dd9 100644
+--- a/zig/src/core/contract/inkling2_ops_records.zig
++++ b/zig/src/core/contract/inkling2_ops_records.zig
+@@ -17,6 +17,7 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_tobf", .symbol = "tf_ink2_tobf", .image = "inkling2_ops", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 12, .static = 0, .bound = 0 }, .{ .regs = 12, .static = 0, .bound = 0 }, .{ .regs = 12, .static = 0, .bound = 0 }, .{ .regs = 12, .static = 0, .bound = 0 }, .{ .regs = 12, .static = 0, .bound = 0 } } },
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_put_words", .symbol = "tf_ink2_put_words", .image = "inkling2_ops", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 10, .static = 0, .bound = 0 }, .{ .regs = 10, .static = 0, .bound = 0 } } },
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_rowdot_tiles", .symbol = "tf_ink2_rowdot_tiles", .image = "inkling2_rows", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 98, .static = 24576, .bound = 256 }, .{ .regs = 98, .static = 24576, .bound = 256 }, .{ .regs = 98, .static = 24576, .bound = 256 }, .{ .regs = 106, .static = 24576, .bound = 256 }, .{ .regs = 106, .static = 24576, .bound = 256 } } },
++    .{ .launch = .{ .name = "inkling2 ops tf_ink2_topk_warp", .symbol = "tf_ink2_topk_warp", .image = "inkling2_rows", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_prompt_tail", .symbol = "tf_ink2_prompt_tail", .image = "inkling2_rows", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 26, .static = 0, .bound = 32 }, .{ .regs = 30, .static = 0, .bound = 32 }, .{ .regs = 26, .static = 0, .bound = 32 }, .{ .regs = 24, .static = 0, .bound = 32 }, .{ .regs = 24, .static = 0, .bound = 32 } } },
+ };
+ /// nvcc 13.2's, where it differs: pending (no 13.2 compiler measured).
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 4039ef2d3..37e53bdf5 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -101,4 +101,5 @@ pub const records = [_]Override{
+     .{ .name = "inkling2 dspark tf_ink2_dsp_pick_many", .usage = .{ .{ .regs = 23, .static = 256, .bound = 1024 }, .{ .regs = 24, .static = 256, .bound = 1024 }, .{ .regs = 24, .static = 256, .bound = 1024 }, .{ .regs = 25, .static = 256, .bound = 1024 }, .{ .regs = 25, .static = 256, .bound = 1024 } } },
+     .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_dots", .usage = .{ .{ .regs = 32, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 34, .static = 2048, .bound = 256 }, .{ .regs = 34, .static = 2048, .bound = 256 } } },
+     .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_gate", .usage = .{ .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 } } },
++    .{ .name = "inkling2 ops tf_ink2_topk_warp", .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 } } },
+ };
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index eeb405572..e9fc554e3 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -512,7 +512,7 @@ pub const Forward = struct {
+                 try ops.mix(k, s, mm);
+             }
+             try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+-            try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
++            if (c.experts <= 512) try ops.topkWarp(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale) else try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             const out = f.slot(b.moe, n);
+             var r0: usize = 0;
+             while (r0 < n) : (r0 += expert_rows) {
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index fb2bdeeab..ea23dc46f 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -68,6 +68,7 @@ pub const Kernels = struct {
+     mix_rows: cuda.Function,
+     rowdot: cuda.Function,
+     topk: cuda.Function,
++    topk_warp: cuda.Function,
+     gateup: cuda.Function,
+     conv: cuda.Function,
+     softcap: cuda.Function,
+@@ -88,6 +89,7 @@ pub const Kernels = struct {
+             .rows_mod = rows_mod,
+             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
+             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
++            .topk_warp = try rows_mod.function("tf_ink2_topk_warp"),
+             .embed = try mod.function("tf_ink2_embed"),
+             .mix = try mod.function("tf_ink2_mix"),
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+@@ -159,6 +161,16 @@ pub fn topk(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64
+     try go(k.topk, s, .{ .x = @intCast(rows) }, 512, &a);
+ }
+ 
++/// topk's picks and weights with a warp a row (rows.cu, experts <= 512): its order, so the same ids and weights.
++pub fn topkWarp(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, scale: f32) !void {
++    if (experts > 512 or top > 32) return error.Inkling2RouterShape;
++    var a: cuda.Args = .{};
++    for ([_]u64{ scores, bias, pick, wts }) |v| a.add(v);
++    for ([_]usize{ rows, experts, top }) |v| a.add(int(v));
++    a.add(scale);
++    try go(k.topk_warp, s, .{ .x = @intCast((rows + 7) / 8) }, 256, &a);
++}
++
+ /// The softcapped SwiGLU epilogue over `p` (row, slot) pairs, `n` wide: the grid of exl3_experts' gate/up epilogue.
+ pub fn gateup(k: *const Kernels, s: cuda.Stream, g: GateUpArgs) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/tests/cuda/contract_inkling2_ops.zig b/zig/tests/cuda/contract_inkling2_ops.zig
+index 48cbc7606..ce1e72a94 100644
+--- a/zig/tests/cuda/contract_inkling2_ops.zig
++++ b/zig/tests/cuda/contract_inkling2_ops.zig
+@@ -12,7 +12,7 @@ const pick = @import("contract_inkling2_ops_pick.zig");
+ 
+ const G = ref.Gated;
+ const K = ref.Checked;
+-const groups = .{ "embeds", "mixes", "dots", "topks", "gateups", "convs", "rewinds", "caps", "tails", "top1s", "races", "tobfs", "words" };
++const groups = .{ "embeds", "mixes", "dots", "topks", "topkws", "gateups", "convs", "rewinds", "caps", "tails", "top1s", "races", "tobfs", "words" };
+ 
+ pub const Set = struct {
+     k: ref.Kernels = undefined,
+@@ -22,6 +22,7 @@ pub const Set = struct {
+     dots: [6]G(rows.Rowdot) = undefined,
+     caps: [2]G(rows.Softcap) = undefined,
+     topks: [2]K(route.Topk) = undefined,
++    topkws: [2]K(route.Topk) = undefined, // the forward's router: a warp a row
+     gateups: [2]G(route.Gateup) = undefined,
+     tails: [3]G(route.Tail) = undefined,
+     convs: [8]G(conv.Conv) = undefined,
+@@ -44,6 +45,7 @@ pub const Set = struct {
+         for (&set.dots, dots, 0..) |*x, d, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .dot = d, .tiles = i == 3 or i == 4, .short = i == 5 } };
+         for (&set.caps, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .wrong = i == 1 } };
+         for (&set.topks, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .unbiased = i == 1 } };
++        for (&set.topkws, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .unbiased = i == 1, .warp = true } };
+         for (&set.gateups, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .swapped = i == 1 } };
+         for (&set.tails, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .f32_out = i == 1, .shifted = i == 2 } };
+         const cf = [_]conv.Form{ .kv_static, .kv_dynamic, .attn, .attn_boundary, .mlp, .kv_static, .attn, .kv_static };
+diff --git a/zig/tests/cuda/contract_inkling2_ops_route.zig b/zig/tests/cuda/contract_inkling2_ops_route.zig
+index c17be9c58..dee496a2b 100644
+--- a/zig/tests/cuda/contract_inkling2_ops_route.zig
++++ b/zig/tests/cuda/contract_inkling2_ops_route.zig
+@@ -20,8 +20,13 @@ const topk_rule = "the 8 largest score + bias, the lower id on ties, a NaN never
+     "weights score / (sum of the picks' scores + 1e-20) x 8 in fp32";
+ 
+ /// Rows x experts x picks: every row of a call, a block each.
+-pub fn topkSpec(unbiased: bool) c.Spec {
++pub fn topkSpec(unbiased: bool, warp: bool) c.Spec {
+     const served = &[_]c.Shape{ .{ .rows = 16, .n = experts, .k = top }, .{ .rows = 1, .n = experts, .k = top }, .{ .rows = 128, .n = experts, .k = top }, .{ .rows = 2048, .n = experts, .k = top } };
++    const mini = &[_]c.Shape{ .{ .rows = 1, .n = 128, .k = top }, .{ .rows = 6, .n = 128, .k = top }, .{ .rows = 64, .n = 128, .k = top }, .{ .rows = 2048, .n = 128, .k = top }, .{ .rows = 16, .n = experts, .k = top } };
++    if (warp) {
++        const wname = if (unbiased) "control: inkling2 ops tf_ink2_topk_warp without the selection bias" else "inkling2 ops tf_ink2_topk_warp (a warp a row, Mini's 128 experts and Small's 384)";
++        return .{ .name = wname, .accum = .none, .depth = ref.noSums, .out = .raw, .nan = .{ .stated = topk_rule }, .served = if (unbiased) mini[0..2] else mini };
++    }
+     const name = if (unbiased) "control: inkling2 ops tf_ink2_topk without the selection bias" else "inkling2 ops tf_ink2_topk (sigmoid scores, bias, route scale 8)";
+     return .{ .name = name, .accum = .none, .depth = ref.noSums, .out = .raw, .nan = .{ .stated = topk_rule }, .served = if (unbiased) served[0..2] else served };
+ }
+@@ -30,6 +35,8 @@ pub fn topkSpec(unbiased: bool) c.Spec {
+ pub const Topk = struct {
+     kern: *const ops.Kernels,
+     unbiased: bool = false,
++    /// tf_ink2_topk_warp (ops.topkWarp), the forward's router for up to 512 experts
++    warp: bool = false,
+     shape: c.Shape = undefined,
+     scores: []f32 = &.{},
+     bias: []f32 = &.{},
+@@ -37,7 +44,7 @@ pub const Topk = struct {
+     out: [2]u64 = @splat(0),
+ 
+     pub fn spec(self: *const Topk) c.Spec {
+-        return topkSpec(self.unbiased);
++        return topkSpec(self.unbiased, self.warp);
+     }
+ 
+     pub fn control(self: *const Topk) ?g.Gate {
+@@ -78,7 +85,9 @@ pub const Topk = struct {
+ 
+     pub fn run(self: *Topk, rig: *rig_.Rig) !void {
+         const bias = if (self.unbiased) self.dev[2] else self.dev[1];
+-        try ops.topk(self.kern, rig.s, self.dev[0], bias, self.out[0], self.out[1], self.shape.rows, self.shape.n, self.shape.k, route_scale);
++        const sh = self.shape;
++        if (self.warp) return ops.topkWarp(self.kern, rig.s, self.dev[0], bias, self.out[0], self.out[1], sh.rows, sh.n, sh.k, route_scale);
++        try ops.topk(self.kern, rig.s, self.dev[0], bias, self.out[0], self.out[1], sh.rows, sh.n, sh.k, route_scale);
+     }
+ 
+     pub fn count(self: *const Topk) usize {
+-- 
+2.53.0
+

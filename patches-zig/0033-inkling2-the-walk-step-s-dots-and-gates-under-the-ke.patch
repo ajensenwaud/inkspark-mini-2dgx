@@ -1,0 +1,38 @@
+From a3714092e4257ce8356d88f158e3b14164c5a84f Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:04:31 +1100
+Subject: [PATCH 33/37] inkling2: the walk step's dots and gates under the
+ kernel contract
+
+---
+ zig/src/core/contract/inkling2_dspark_records.zig  | 2 ++
+ zig/src/core/contract/measurements/pending_133.zig | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/zig/src/core/contract/inkling2_dspark_records.zig b/zig/src/core/contract/inkling2_dspark_records.zig
+index 2cc174b71..e1d9dbd8d 100644
+--- a/zig/src/core/contract/inkling2_dspark_records.zig
++++ b/zig/src/core/contract/inkling2_dspark_records.zig
+@@ -23,6 +23,8 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2 dspark tf_ink2_dsp_ctx_many", .symbol = "tf_ink2_dsp_ctx_many", .image = "inkling2_dspark", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_many", .symbol = "tf_ink2_dsp_rnn_many", .image = "inkling2_dspark", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 40, .static = 5120, .bound = 256 }, .{ .regs = 40, .static = 5120, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 dspark tf_ink2_dsp_pick_many", .symbol = "tf_ink2_dsp_pick_many", .image = "inkling2_dspark", .threads = 1024, .min_sm = 80 }, .usage = .{ .{ .regs = 23, .static = 256, .bound = 1024 }, .{ .regs = 24, .static = 256, .bound = 1024 }, .{ .regs = 24, .static = 256, .bound = 1024 }, .{ .regs = 25, .static = 256, .bound = 1024 }, .{ .regs = 25, .static = 256, .bound = 1024 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_dots", .symbol = "tf_ink2_dsp_rnn_dots", .image = "inkling2_dspark", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 36, .static = 2048, .bound = 256 }, .{ .regs = 36, .static = 2048, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_gate", .symbol = "tf_ink2_dsp_rnn_gate", .image = "inkling2_dspark", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 } }, .later_pending = true },
+ };
+ /// nvcc 13.2's, where it differs: none measured (no 13.2 compiler on the fleet).
+ pub const cuda_132 = [_]registry.Override{};
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 0a0bab031..4039ef2d3 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -99,4 +99,6 @@ pub const records = [_]Override{
+     .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_many", .usage = .{ .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 39, .static = 5120, .bound = 256 }, .{ .regs = 39, .static = 5120, .bound = 256 } } },
+     .{ .name = "inkling2_pattn tf_ink2_kv_widen", .usage = .{ .{ .regs = 0, .static = 0 }, .{ .regs = 0, .static = 0 }, .{ .regs = 38, .static = 0, .bound = 512 }, .{ .regs = 38, .static = 0, .bound = 512 }, .{ .regs = 38, .static = 0, .bound = 512 } } },
+     .{ .name = "inkling2 dspark tf_ink2_dsp_pick_many", .usage = .{ .{ .regs = 23, .static = 256, .bound = 1024 }, .{ .regs = 24, .static = 256, .bound = 1024 }, .{ .regs = 24, .static = 256, .bound = 1024 }, .{ .regs = 25, .static = 256, .bound = 1024 }, .{ .regs = 25, .static = 256, .bound = 1024 } } },
++    .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_dots", .usage = .{ .{ .regs = 32, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 34, .static = 2048, .bound = 256 }, .{ .regs = 34, .static = 2048, .bound = 256 } } },
++    .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_gate", .usage = .{ .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 } } },
+ };
+-- 
+2.53.0
+

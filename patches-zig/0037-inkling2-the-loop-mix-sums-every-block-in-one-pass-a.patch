@@ -1,0 +1,130 @@
+From d25a2299c375b6da37ed466d8136a8bb98734d48 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:56:57 +1100
+Subject: [PATCH 37/37] inkling2: the loop mix sums every block in one pass and
+ one tree
+
+---
+ zig/kernels/cuda/inkling2/loop.cu             | 68 ++++++++++++++-----
+ .../core/contract/inkling2_loop_records.zig   |  2 +-
+ .../contract/measurements/pending_133.zig     |  2 +-
+ 3 files changed, 54 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/loop.cu b/zig/kernels/cuda/inkling2/loop.cu
+index 01307ee73..9d56933df 100644
+--- a/zig/kernels/cuda/inkling2/loop.cu
++++ b/zig/kernels/cuda/inkling2/loop.cu
+@@ -316,32 +316,68 @@ struct Norms {
+ 
+ }  // namespace ink2_loop
+ 
+-// The block attention-residual mix of tf_ink2_mix_rows, same sums in the same order, left unnormed: a block a row.
++// tf_ink2_mix_rows's block mix, its sums and order, left unnormed, a block a row: every block's sums in one tree.
+ extern "C" __global__ void __launch_bounds__(kRowThreads) tf_ink2_loop_mix(const RawMix a) {
+-    __shared__ float sh[32];
++    constexpr int kV = 1 + kMaxQueries;
++    __shared__ float sh[(kMaxBlocks + 1) * kV * 32];
+     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
+     __shared__ float rr[kMaxBlocks + 1];
++    __shared__ const uint16_t* bp[kMaxBlocks];  // the block pointers: a run-time index into a's array goes to the stack
+     const size_t row = blockIdx.x;
+     const int C = a.C, n = a.n_blocks + 1, groups = blockDim.x >> 5;
++    if (threadIdx.x < kMaxBlocks) bp[threadIdx.x] = a.blocks[threadIdx.x];
++    __syncthreads();
+     auto entry = [&](int j, int c) -> float {
+-        if (j < a.n_blocks) return bf(a.blocks[j][row * C + c]);
++        if (j < a.n_blocks) return bf(bp[j][row * C + c]);
+         return a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * C + c])
+                               : static_cast<const float*>(a.partial)[row * C + c];
+     };
+-    for (int j = 0; j < n; ++j) {
+-        float v[1 + kMaxQueries] = {0.0f, 0.0f, 0.0f, 0.0f};
+-        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+-            const float x = entry(j, c);
+-            v[0] += x * x;
+-            for (int q = 0; q < a.nq; ++q) v[1 + q] += x * a.query[static_cast<size_t>(q) * C + c];
+-        }
+-        for (int q = 0; q < 1 + kMaxQueries; ++q) v[q] = tf_common::block_sum_tree(v[q], sh, groups);
+-        const float r = rsqrtf(v[0] / C + 1e-6f);
+-        if (threadIdx.x == 0) {
+-            rr[j] = r;
+-            for (int q = 0; q < a.nq; ++q) wts[q][j] = v[1 + q] * r * rsqrtf(static_cast<float>(C));
+-        }
++    float v[kMaxBlocks + 1][kV];
++#pragma unroll
++    for (int j = 0; j < kMaxBlocks + 1; ++j)
++#pragma unroll
++        for (int q = 0; q < kV; ++q) v[j][q] = 0.0f;
++    for (int c = threadIdx.x; c < C; c += blockDim.x) {
++        float qc[kMaxQueries];
++#pragma unroll
++        for (int q = 0; q < kMaxQueries; ++q) qc[q] = q < a.nq ? a.query[static_cast<size_t>(q) * C + c] : 0.0f;
++#pragma unroll
++        for (int j = 0; j < kMaxBlocks + 1; ++j)
++            if (j < n) {
++                const float x = entry(j, c);
++                v[j][0] += x * x;
++#pragma unroll
++                for (int q = 0; q < kMaxQueries; ++q)
++                    if (q < a.nq) v[j][1 + q] += x * qc[q];
++            }
+     }
++    // tf_common::block_sum_tree on each: the warp's butterfly, lane 0's into slot w, a butterfly over the slots
++    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
++#pragma unroll
++    for (int j = 0; j < kMaxBlocks + 1; ++j)
++#pragma unroll
++        for (int q = 0; q < kV; ++q)
++            if (j < n) {
++                const float t = tf_common::warp_sum(v[j][q]);
++                if (lane == 0) sh[(j * kV + q) * 32 + w] = t;
++            }
++    __syncthreads();
++    if (w == 0)
++#pragma unroll
++        for (int j = 0; j < kMaxBlocks + 1; ++j)
++            if (j < n) {
++                float t[kV];
++#pragma unroll
++                for (int q = 0; q < kV; ++q)
++                    t[q] = tf_common::warp_sum(lane < groups ? sh[(j * kV + q) * 32 + lane] : 0.0f);
++                const float r = rsqrtf(t[0] / C + 1e-6f);
++                if (lane == 0) {
++                    rr[j] = r;
++#pragma unroll
++                    for (int q = 0; q < kMaxQueries; ++q)
++                        if (q < a.nq) wts[q][j] = t[1 + q] * r * rsqrtf(static_cast<float>(C));
++                }
++            }
+     __syncthreads();
+     if (threadIdx.x < a.nq) {
+         float* l = wts[threadIdx.x];
+diff --git a/zig/src/core/contract/inkling2_loop_records.zig b/zig/src/core/contract/inkling2_loop_records.zig
+index e9a67fd16..a9562599e 100644
+--- a/zig/src/core/contract/inkling2_loop_records.zig
++++ b/zig/src/core/contract/inkling2_loop_records.zig
+@@ -8,7 +8,7 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_down16", .symbol = "tf_ink2_loop_down16", .image = "inkling2_loop", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 46, .static = 4100, .bound = 128 }, .{ .regs = 44, .static = 4100, .bound = 128 }, .{ .regs = 44, .static = 4100, .bound = 128 }, .{ .regs = 48, .static = 4100, .bound = 128 }, .{ .regs = 48, .static = 4100, .bound = 128 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_down64", .symbol = "tf_ink2_loop_down64", .image = "inkling2_loop", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 78, .static = 16388, .bound = 128 }, .{ .regs = 98, .static = 16388, .bound = 128 }, .{ .regs = 98, .static = 16388, .bound = 128 }, .{ .regs = 96, .static = 16388, .bound = 128 }, .{ .regs = 96, .static = 16388, .bound = 128 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_blend", .symbol = "tf_ink2_loop_blend", .image = "inkling2_loop", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 39, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 } }, .later_pending = true },
+-    .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_mix", .symbol = "tf_ink2_loop_mix", .image = "inkling2_loop", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_mix", .symbol = "tf_ink2_loop_mix", .image = "inkling2_loop", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 64, .static = 4816, .bound = 512 }, .{ .regs = 64, .static = 4816, .bound = 512 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_norm", .symbol = "tf_ink2_loop_norm", .image = "inkling2_loop", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 17, .static = 128, .bound = 512 }, .{ .regs = 18, .static = 128, .bound = 512 }, .{ .regs = 18, .static = 128, .bound = 512 }, .{ .regs = 22, .static = 128, .bound = 512 }, .{ .regs = 22, .static = 128, .bound = 512 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_bank", .symbol = "tf_ink2_loop_bank", .image = "inkling2_loop", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 18, .static = 0, .bound = 256 }, .{ .regs = 18, .static = 0, .bound = 256 } }, .later_pending = true },
+ };
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 63f6f4477..50ac06fdc 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -80,7 +80,7 @@ pub const records = [_]Override{
+     .{ .name = "inkling2 loop tf_ink2_loop_down16", .usage = .{ .{ .regs = 46, .static = 4100, .bound = 128 }, .{ .regs = 44, .static = 4100, .bound = 128 }, .{ .regs = 44, .static = 4100, .bound = 128 }, .{ .regs = 48, .static = 4100, .bound = 128 }, .{ .regs = 48, .static = 4100, .bound = 128 } } },
+     .{ .name = "inkling2 loop tf_ink2_loop_down64", .usage = .{ .{ .regs = 78, .static = 16388, .bound = 128 }, .{ .regs = 98, .static = 16388, .bound = 128 }, .{ .regs = 98, .static = 16388, .bound = 128 }, .{ .regs = 100, .static = 16388, .bound = 128 }, .{ .regs = 100, .static = 16388, .bound = 128 } } },
+     .{ .name = "inkling2 loop tf_ink2_loop_blend", .usage = .{ .{ .regs = 39, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 }, .{ .regs = 40, .static = 8192, .bound = 256 } } },
+-    .{ .name = "inkling2 loop tf_ink2_loop_mix", .usage = .{ .{ .regs = 32, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 }, .{ .regs = 40, .static = 272, .bound = 512 } } },
++    .{ .name = "inkling2 loop tf_ink2_loop_mix", .usage = .{ .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 64, .static = 4816, .bound = 512 }, .{ .regs = 64, .static = 4816, .bound = 512 } } },
+     .{ .name = "inkling2 loop tf_ink2_loop_norm", .usage = .{ .{ .regs = 17, .static = 128, .bound = 512 }, .{ .regs = 18, .static = 128, .bound = 512 }, .{ .regs = 18, .static = 128, .bound = 512 }, .{ .regs = 20, .static = 128, .bound = 512 }, .{ .regs = 20, .static = 128, .bound = 512 } } },
+     .{ .name = "inkling2 loop tf_ink2_loop_bank", .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 18, .static = 0, .bound = 256 }, .{ .regs = 18, .static = 0, .bound = 256 } } },
+     .{ .name = "exl3_linear tf_exl3_group5_8_2_4", .usage = .{ .{ .regs = 195, .static = 128, .bound = 128 }, .{ .regs = 196, .static = 128, .bound = 128 }, .{ .regs = 196, .static = 128, .bound = 128 }, .{ .regs = 166, .static = 128, .bound = 128 }, .{ .regs = 166, .static = 128, .bound = 128 } } },
+-- 
+2.53.0
+

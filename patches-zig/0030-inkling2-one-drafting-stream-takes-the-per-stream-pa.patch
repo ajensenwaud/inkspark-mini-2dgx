@@ -1,0 +1,29 @@
+From ff0fe9cdb73e684c5da6f86f4bf6ec5350fdeec8 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:19:46 +1100
+Subject: [PATCH 30/37] inkling2: one drafting stream takes the per-stream pass
+
+---
+ zig/src/families/inkling2/engine.zig | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 5a8cc56b4..04ea30acf 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -552,8 +552,10 @@ pub const Engine = struct {
+             bs[nb] = .{ .slot = s, .anchor = r.anchor, .p = at, .race = race, .out = r.out };
+             nb += 1;
+         }
+-        // Mini: every absorb and block in one batched pass; Small: one pass for the blocks, as released
+-        if (dr.many != null) return dmany.pass(dr, &e.m, e.stream, e.exchange, &e.w, abs[0..na], bs[0..nb]);
++        // Mini: several streams in one batched pass, one alone on the per-stream kernels (same drafts); Small: released
++        const lone = na <= 1 and nb <= 1 and (na == 0 or nb == 0 or abs[0].slot == bs[0].slot);
++        if (dr.many != null and !lone) return dmany.pass(dr, &e.m, e.stream, e.exchange, &e.w, abs[0..na], bs[0..nb]);
++        for (abs[0..na]) |a| try dr.absorb(e.stream, a.slot, a.slot.stash, a.rows, a.p0);
+         if (nb > 0) try dr.draftMany(&e.m, e.stream, e.exchange, &e.w, bs[0..nb]); // every block in one pass
+     }
+ 
+-- 
+2.53.0
+

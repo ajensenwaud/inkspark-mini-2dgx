@@ -1,0 +1,246 @@
+From e5d19105574493f2413c9cd29f5d74b48c8b32fb Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:40:31 +1100
+Subject: [PATCH 35/37] inkling2: sliding decode chunks copy their next K/V
+ tile during this one
+
+---
+ zig/kernels/cuda/inkling2/attention.cu        | 48 +++++++++++++++++--
+ .../core/contract/inkling2_attn_records.zig   |  1 +
+ .../contract/measurements/pending_133.zig     |  1 +
+ zig/src/families/inkling2/kernels.zig         | 11 ++++-
+ zig/src/families/inkling2/kernels_test.zig    | 11 ++++-
+ .../cuda/contract_inkling2_attn_rows.zig      |  2 +-
+ 6 files changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 222ecdf0a..baaf2ec96 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp8.h>
+ 
++#include "common/cp_async.cuh"
+ #include "common/qmm_frag.cuh"
+ 
+ namespace ink2 {
+@@ -228,8 +229,11 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+     return __fadd_rn(__fmul_rn(o, a), __fmul_rn(p, b));
+ }
+ 
++// One stage of a block's K and V tiles in shared memory (tf_ink2_attn_pf holds two).
++constexpr int kStage = 2 * kKeys * kPad;
++
+ // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
+-template <bool FOLD, bool KV8 = false>
++template <bool FOLD, bool KV8 = false, bool PF = false>  // PF (sliding chunks): the next K/V tile's copies in flight
+ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                                          const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                          const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+@@ -293,9 +297,28 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+         m[0] = m[1] = -INFINITY;
+         l[0] = l[1] = 0.0f;
+         const int k_lo = max(s_lo, tile_lo), k_hi = min(s_hi, tile_hi);
+-        for (int kt = k_lo & ~(kKeys - 1); kt <= k_hi; kt += kKeys) {
++        // PF: tile kt's 16-byte copies into stage st, zero-filled outside k_lo..k_hi as the loads below
++        auto issue = [&](int kt, int st) {
++            const size_t slot0 = static_cast<size_t>(kt % ring);
++            for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += 128) {
++                const int key = e >> 4, col = (e & 15) * 8, kp = kt + key;
++                const bool in = kp >= k_lo && kp <= k_hi;
++                const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++                tf_common::cp16z(ks + st * kStage + key * kPad + col, kc + at, in);
++                tf_common::cp16z(vs + st * kStage + key * kPad + col, vc + at, in);
++            }
++            tf_common::cp_commit();
++        };
++        int stage = 0;
++        if constexpr (PF) issue(k_lo & ~(kKeys - 1), 0);
++        for (int kt = k_lo & ~(kKeys - 1); kt <= k_hi; kt += kKeys, stage ^= 1) {
+             __syncthreads();
+             const size_t slot0 = static_cast<size_t>(kt % ring);
++            if constexpr (PF) {
++                if (kt + kKeys <= k_hi) issue(kt + kKeys, stage ^ 1);
++                else tf_common::cp_commit();  // an empty group: the wait below always leaves only the next tile's
++                tf_common::cp_wait<1>();
++            }
+             if (KV8) {  // both tensors' loads in flight before either is converted (tile8's halves)
+                 Raw8 rk, rv;
+                 fetch8(rk, reinterpret_cast<const uint8_t*>(kc), ksc, s.off, kv_heads, ring, kvh, kt, k_lo, k_hi);
+@@ -303,7 +326,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+                 store8(rk, ks);
+                 store8(rv, vs);
+             }
+-            for (int e = threadIdx.x; !KV8 && e < kKeys * (kDim / 8); e += 128) {
++            for (int e = threadIdx.x; !KV8 && !PF && e < kKeys * (kDim / 8); e += 128) {
+                 const int key = e >> 4, col = (e & 15) * 8;
+                 const int kp = kt + key;
+                 uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+@@ -317,10 +340,12 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+             }
+             __syncthreads();
+             if (!busy) continue;
++            const uint16_t* kst = PF ? ks + stage * kStage : ks;
++            const uint16_t* vst = PF ? vs + stage * kStage : vs;
+             float sc[8][4];
+             for (int j = 0; j < 8; ++j) {
+                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+-                const uint16_t* krow = ks + (8 * j + g) * kPad + 2 * t;
++                const uint16_t* krow = kst + (8 * j + g) * kPad + 2 * t;
+                 for (int k = 0; k < 8; ++k) {
+                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(krow + 16 * k);
+                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(krow + 16 * k + 8);
+@@ -367,7 +392,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+                 const uint32_t a0 = pack(p[2 * u][0], p[2 * u][1]), a1 = pack(p[2 * u][2], p[2 * u][3]);
+                 const uint32_t a2 = pack(p[2 * u + 1][0], p[2 * u + 1][1]);
+                 const uint32_t a3 = pack(p[2 * u + 1][2], p[2 * u + 1][3]);
+-                const uint16_t* v0 = vs + (16 * u + 2 * t) * kPad + g;
++                const uint16_t* v0 = vst + (16 * u + 2 * t) * kPad + g;
+                 for (int n = 0; n < 16; ++n) {
+                     const uint16_t* vp = v0 + 8 * n;
+                     const uint32_t b0 = pack(vp[0], vp[kPad]);
+@@ -380,6 +405,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+             l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+             l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+         }
++        if constexpr (PF) tf_common::cp_wait<0>();  // nothing in flight past the block's last tile
+         if (FOLD) {
+             for (int i = 0; i < 2; ++i) {
+                 if (!ok[i] || s_lo > pos[i]) continue;  // the merge folds a row's sub-chunks up to its own
+@@ -422,6 +448,18 @@ extern "C" __global__ void __launch_bounds__(128)
+                     scale, split, ks, vs);
+ }
+ 
++// Sliding layers as tf_ink2_attn with each block's next K/V tile copied during this one: two stages, 69,632 B dynamic.
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_pf(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
++                    const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                    float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                    int window, int chunk, int c0, int chunks, float scale, int split) {
++    using namespace ink2;
++    extern __shared__ __align__(16) uint16_t pf_smem[];
++    attnTile<false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
++                                 chunks, scale, split, pf_smem, pf_smem + kKeys * kPad);
++}
++
+ // Split global calls on fp8 caches (TF_INKLING2_KV=fp8): tiles dequantised to bf16 at load, the rest as tf_ink2_attn.
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_ink2_attn8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+diff --git a/zig/src/core/contract/inkling2_attn_records.zig b/zig/src/core/contract/inkling2_attn_records.zig
+index 585b967ff..89df07409 100644
+--- a/zig/src/core/contract/inkling2_attn_records.zig
++++ b/zig/src/core/contract/inkling2_attn_records.zig
+@@ -6,6 +6,7 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2_attn tf_ink2_prep", .symbol = "tf_ink2_prep", .image = "inkling2_attn", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 26, .static = 0 }, .{ .regs = 26, .static = 0 }, .{ .regs = 26, .static = 0 }, .{ .regs = 28, .static = 0 }, .{ .regs = 28, .static = 0 } } },
+     .{ .launch = .{ .name = "inkling2_attn tf_ink2_rel_table", .symbol = "tf_ink2_rel_table", .image = "inkling2_attn", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 31, .static = 0 }, .{ .regs = 38, .static = 0 }, .{ .regs = 38, .static = 0 }, .{ .regs = 39, .static = 0 }, .{ .regs = 39, .static = 0 } } },
+     .{ .launch = .{ .name = "inkling2_attn tf_ink2_attn", .symbol = "tf_ink2_attn", .image = "inkling2_attn", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 208, .static = 34816, .bound = 128 }, .{ .regs = 208, .static = 34816, .bound = 128 }, .{ .regs = 208, .static = 34816, .bound = 128 }, .{ .regs = 188, .static = 34816, .bound = 128 }, .{ .regs = 188, .static = 34816, .bound = 128 } } },
++    .{ .launch = .{ .name = "inkling2_attn tf_ink2_attn_pf", .symbol = "tf_ink2_attn_pf", .image = "inkling2_attn", .threads = 128, .dynamic = 69632, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 209, .static = 0, .bound = 128 }, .{ .regs = 204, .static = 0, .bound = 128 }, .{ .regs = 204, .static = 0, .bound = 128 }, .{ .regs = 202, .static = 0, .bound = 128 }, .{ .regs = 202, .static = 0, .bound = 128 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_attn tf_ink2_attn_fold", .symbol = "tf_ink2_attn_fold", .image = "inkling2_attn", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 254, .static = 34816, .bound = 128 }, .{ .regs = 254, .static = 34816, .bound = 128 }, .{ .regs = 254, .static = 34816, .bound = 128 }, .{ .regs = 255, .static = 34816, .bound = 128 }, .{ .regs = 255, .static = 34816, .bound = 128 } } },
+     .{ .launch = .{ .name = "inkling2_attn tf_ink2_merge", .symbol = "tf_ink2_merge", .image = "inkling2_attn", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 0 }, .{ .regs = 40, .static = 0 }, .{ .regs = 40, .static = 0 }, .{ .regs = 40, .static = 0 }, .{ .regs = 40, .static = 0 } } },
+     .{ .launch = .{ .name = "inkling2_pattn tf_ink2_attn_prompt", .symbol = "tf_ink2_attn_prompt", .image = "inkling2_pattn", .threads = 256, .dynamic = 98304, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 37e53bdf5..8a553087e 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -102,4 +102,5 @@ pub const records = [_]Override{
+     .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_dots", .usage = .{ .{ .regs = 32, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 39, .static = 2048, .bound = 256 }, .{ .regs = 34, .static = 2048, .bound = 256 }, .{ .regs = 34, .static = 2048, .bound = 256 } } },
+     .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_gate", .usage = .{ .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 } } },
+     .{ .name = "inkling2 ops tf_ink2_topk_warp", .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 } } },
++    .{ .name = "inkling2_attn tf_ink2_attn_pf", .usage = .{ .{ .regs = 209, .static = 0, .bound = 128 }, .{ .regs = 204, .static = 0, .bound = 128 }, .{ .regs = 204, .static = 0, .bound = 128 }, .{ .regs = 202, .static = 0, .bound = 128 }, .{ .regs = 202, .static = 0, .bound = 128 } } },
+ };
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 6b600012f..c8c93d735 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -20,6 +20,9 @@ pub const split_rows = 64;
+ pub const prompt_pairs = 128;
+ pub const prompt_threads = 256;
+ pub const prompt_shared = 3 * 2 * tile_keys * head_dim * 2;
++/// tf_ink2_attn_pf's two stages of K and V tiles (64 keys x 136 padded bf16 columns each), for calls of few tiles.
++pub const pf_shared = 2 * 2 * tile_keys * (head_dim + 8) * 2;
++pub const pf_tiles = 2;
+ 
+ /// One stream's rows in a call (attention.cu's Seg): rows row0.. at positions p0.., its caches `off` elements in.
+ pub const Seg = extern struct { row0: i32, n: i32, p0: i32, pad: i32 = 0, off: i64 };
+@@ -99,6 +102,7 @@ pub const Kernels = struct {
+     prep: cuda.Function,
+     rel_table: cuda.Function,
+     attn: cuda.Function,
++    attn_pf: cuda.Function,
+     attn_fold: cuda.Function,
+     merge: cuda.Function,
+     prep8: cuda.Function,
+@@ -119,6 +123,8 @@ pub const Kernels = struct {
+         try attn_prompt.allowDynamicShared(prompt_shared);
+         const attn_prompt8 = try pmod.function("tf_ink2_attn_prompt8");
+         try attn_prompt8.allowDynamicShared(prompt_shared);
++        const attn_pf = try mod.function("tf_ink2_attn_pf");
++        try attn_pf.allowDynamicShared(pf_shared);
+         return .{
+             .mod = mod,
+             .pmod = pmod,
+@@ -128,6 +134,7 @@ pub const Kernels = struct {
+             .prep = try mod.function("tf_ink2_prep"),
+             .rel_table = try mod.function("tf_ink2_rel_table"),
+             .attn = try mod.function("tf_ink2_attn"),
++            .attn_pf = attn_pf,
+             .attn_fold = try mod.function("tf_ink2_attn_fold"),
+             .merge = try mod.function("tf_ink2_merge"),
+             .prep8 = try mod.function("tf_ink2_prep8"),
+@@ -208,7 +215,9 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, 0, stride }) |v| a.add(int(v));
+         a.add(scale);
+         a.add(int(0));
+-        try go(k.attn, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, l) }, 128, &a);
++        const grid: cuda.Dim3 = .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, l) };
++        // a call of few tiles copies each block's next K/V tile during this one (the same tiles, the same sums)
++        if (r.n_tiles <= pf_tiles) try goShared(k.attn_pf, s, grid, 128, pf_shared, &a) else try go(k.attn, s, grid, 128, &a);
+     } else if (split(r, stride, slots)) {
+         // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
+         per = subs;
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index ffc2c5045..13e58da3d 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -60,7 +60,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .prep8 = fun.of(&d, 5), .attn8 = fun.of(&d, 6), .attn_fold8 = fun.of(&d, 7), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 8), .widen = fun.of(&d, 9) };
++    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .attn_pf = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .prep8 = fun.of(&d, 5), .attn8 = fun.of(&d, 6), .attn_fold8 = fun.of(&d, 7), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 8), .widen = fun.of(&d, 9) };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
+     const l = k.Layer.global(1048576, false);
+@@ -109,6 +109,15 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     var sl8 = k.Layer.sliding(1024, 1);
+     sl8.kv8 = true;
+     try t.expectError(error.Inkling2Kv8Sliding, k.attend(&kern, s, r, sl8, 64, all, 0, kv8, 0, 0, 0, 0, 0, 0));
++    // sliding calls of up to two tiles take the two-stage kernel and its 69,632 bytes; more tiles keep tf_ink2_attn
++    try t.expectEqual(@as(u32, 69632), k.pf_shared);
++    var near = r;
++    near.last_pos = 5000;
++    try k.attend(&kern, s, near, k.Layer.sliding(1024, 1), 64, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
++    try t.expectEqual(@as(u32, 69632), Fake.shared[2]);
++    near.n_tiles = 3;
++    try k.attend(&kern, s, near, k.Layer.sliding(1024, 1), 64, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
++    try t.expectEqual(@as(u32, 0), Fake.shared[2]);
+ }
+ 
+ test "inkling2 kernels: an fp8 stream at 1M holds 132 of the 256 bytes a key head and token of a bf16 one" {
+diff --git a/zig/tests/cuda/contract_inkling2_attn_rows.zig b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+index 71aaac077..70e64e284 100644
+--- a/zig/tests/cuda/contract_inkling2_attn_rows.zig
++++ b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+@@ -42,7 +42,7 @@ pub fn spec(path: Path) c.Spec {
+     var x = s;
+     switch (path) {
+         .sliding => {
+-            x.name = "inkling2 attn tf_ink2_attn + tf_ink2_merge (sliding layers: window 1,024, 256-key chunks)";
++            x.name = "inkling2 attn tf_ink2_attn or _pf + tf_ink2_merge (sliding layers: window 1,024, 256-key chunks)";
+             x.served = &sliding_shapes;
+             x.tiles = .{ rows32, no, .{ .size = 1024 } };
+         },
+-- 
+2.53.0
+

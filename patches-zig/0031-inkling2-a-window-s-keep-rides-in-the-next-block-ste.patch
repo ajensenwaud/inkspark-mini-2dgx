@@ -1,0 +1,180 @@
+From be6be2fb0e6931b192079531d1ecbb7f708bccfd Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:19:46 +1100
+Subject: [PATCH 31/37] inkling2: a window's keep rides in the next block step
+
+---
+ zig/src/families/inkling2/engine.zig | 23 +++++++++++++++++++++--
+ zig/src/families/inkling2/follow.zig | 21 +++++++++++----------
+ zig/src/families/inkling2/lanes.zig  | 25 ++++++++++++++++++++-----
+ 3 files changed, 52 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 04ea30acf..12b630126 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -43,8 +43,8 @@ const Seq = struct {
+ 
+ pub const Options = struct { capacity: usize, drafts: bool = true, vision: ?pictures.Limits = null };
+ 
+-/// A stream's draft request: its slot, the rows of its last window it kept (0: the prompt's), the token after them.
+-pub const Req = struct { slot: u32, n: u32, anchor: u32, out: []u32 };
++/// A stream's draft request: slot, rows its last window kept (0: the prompt's), the token after; `keep`: keepBlock's.
++pub const Req = struct { slot: u32, n: u32, anchor: u32, out: []u32, keep: u32 = 0 };
+ 
+ /// A graph's key: a decode call's rows, streams, attention tiles and partial stride (its global chunks).
+ const Key = struct { n: u32, ni: u32, nt: u32, stride: u32 };
+@@ -403,6 +403,25 @@ pub const Engine = struct {
+         q.rows = 0;
+     }
+ 
++    /// The bound slot's uncommitted window rows (0: none).
++    pub fn pendingRows(e: *const Engine) usize {
++        return e.seqs[e.slot].rows;
++    }
++
++    /// The bound slot's length once its last (uncommitted) window keeps its first `n` rows.
++    pub fn keptPos(e: *const Engine, n: usize) usize {
++        return e.seqs[e.slot].at + n;
++    }
++
++    /// Each request's short keep (its slot's last window), then the block round: every rank in this order.
++    pub fn keepBlock(e: *Engine, reqs: []const Req) !void {
++        for (reqs) |r| if (r.keep > 0) {
++            try e.bind(r.slot);
++            try e.keep(r.keep);
++        };
++        try e.draftBlock(reqs);
++    }
++
+     /// Every conv site's slot-0 state, hist offset (bd's rows), backup offset (convCopy's order), width: on the device.
+     fn siteTable(e: *Engine) !cuda.DeviceBuffer {
+         const st = &e.st.?;
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 8d9c4dead..2a5fd5ac5 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -229,18 +229,19 @@ pub const Leader = struct {
+         try x.e.images(pics, spans);
+     }
+ 
++    /// The bound slot's last window keeps `n` rows; a whole window needs no step (the next window resets the others').
+     pub fn keep(x: *Leader, n: usize) !void {
+-        try x.send(.{ .kind = @backingInt(Kind.keep), .a = n }, &.{});
++        if (n != x.e.pendingRows()) try x.send(.{ .kind = @backingInt(Kind.keep), .a = n }, &.{});
+         try x.e.keep(n);
+     }
+ 
+-    /// The drafter's round on every rank: each request's slot, kept rows, anchor and drafts wanted.
++    /// The drafter's round on every rank: each request's slot, kept rows, anchor, drafts wanted and short keep.
+     pub fn block(x: *Leader, reqs: []const engine.Req) !void {
+         if (reqs.len == 0 or reqs.len > engine.max_shared) return error.TooManyStreams;
+-        var buf: [4 * engine.max_shared]u32 = undefined;
+-        for (reqs, 0..) |r, i| buf[4 * i ..][0..4].* = .{ r.slot, r.n, r.anchor, @intCast(r.out.len) };
+-        try x.send(.{ .kind = @backingInt(Kind.block), .depth = @intCast(reqs.len) }, buf[0 .. 4 * reqs.len]);
+-        try x.e.draftBlock(reqs);
++        var buf: [5 * engine.max_shared]u32 = undefined;
++        for (reqs, 0..) |r, i| buf[5 * i ..][0..5].* = .{ r.slot, r.n, r.anchor, @intCast(r.out.len), r.keep };
++        try x.send(.{ .kind = @backingInt(Kind.block), .depth = @intCast(reqs.len) }, buf[0 .. 5 * reqs.len]);
++        try x.e.keepBlock(reqs);
+     }
+ 
+     pub fn end(x: *Leader) !void {
+@@ -296,15 +297,15 @@ pub fn follow(e: *Engine, link: *Link) !void {
+             },
+             .block => {
+                 const k = h.depth;
+-                if (k == 0 or k > engine.max_shared or step.ids.len != 4 * k) return error.BadStep;
++                if (k == 0 or k > engine.max_shared or step.ids.len != 5 * k) return error.BadStep;
+                 var reqs: [engine.max_shared]engine.Req = undefined;
+                 var outs: [engine.max_shared][engine.window_rows]u32 = undefined;
+                 for (reqs[0..k], 0..) |*r, i| {
+-                    const v = step.ids[4 * i ..][0..4];
++                    const v = step.ids[5 * i ..][0..5];
+                     if (v[3] >= engine.window_rows) return error.BadStep;
+-                    r.* = .{ .slot = v[0], .n = v[1], .anchor = v[2], .out = outs[i][0..v[3]] };
++                    r.* = .{ .slot = v[0], .n = v[1], .anchor = v[2], .out = outs[i][0..v[3]], .keep = v[4] };
+                 }
+-                try e.draftBlock(reqs[0..k]);
++                try e.keepBlock(reqs[0..k]);
+             },
+             .release => {},
+             .save => try e.keepAs(h.a, @intCast(h.seed)),
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 1160b9b19..6e284181d 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -55,6 +55,7 @@ pub fn fixedBlock() !bool {
+ const Lane = struct {
+     slot: u32,
+     pending_rows: ?usize = null,
++    kept: ?usize = null, // rows of that window the round kept (keepFn): committed by the next step on the stream
+     first: ?u64 = null,
+     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
+     held: [max_held]u32 = undefined, // the drafter's block for the next window
+@@ -164,8 +165,9 @@ pub const Lanes = struct {
+     fn bind(self: *Lanes, s: *const lanes.Stream, kept: ?usize) !*Lane {
+         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
+         try self.x.bind(l.slot);
+-        if (l.pending_rows) |rows| try self.x.keep(kept orelse rows);
++        if (l.pending_rows) |rows| try self.x.keep(kept orelse l.kept orelse rows);
+         l.pending_rows = null;
++        l.kept = null;
+         return l;
+     }
+ 
+@@ -327,10 +329,12 @@ pub const Lanes = struct {
+         const self = of(ptr);
+         const t0 = if (prof.global.on) prof.global.enter() else 0;
+         defer if (prof.global.on) prof.global.leave(.keep, t0);
++        // committed by the stream's next step: its block step carries a short keep, a whole window needs none
+         for (windows, paths) |w, path| {
+             if (path.len == 0) return error.EmptyPath;
+             for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+-            _ = try self.bind(w.stream, path.len);
++            const l = self.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++            if (l.pending_rows) |rows| l.kept = if (path.len > rows) return error.BadKeep else path.len;
+         }
+     }
+ 
+@@ -344,8 +348,16 @@ pub const Lanes = struct {
+         var reqs: [engine.max_shared]engine.Req = undefined;
+         var held: [engine.max_shared]*Lane = undefined;
+         for (requests, 0..) |r, i| {
+-            const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
+-            if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
++            const l = self.lanes.getPtr(r.stream) orelse return error.UnknownStream;
++            try self.x.bind(l.slot);
++            var keep: u32 = 0; // a short keep rides in the block step
++            if (l.pending_rows) |rows| {
++                const k = if (r.rows) |x| x.len else l.kept orelse rows;
++                if (k < rows) keep = @intCast(k) else try self.x.keep(k);
++                l.pending_rows = null;
++                l.kept = null;
++            }
++            if (r.position != (if (keep > 0) self.x.e.keptPos(keep) else self.x.e.pos()) + 1) return error.PositionMismatch;
+             if (r.lanes != null) return error.TreesNotBuilt;
+             var n: usize = 0;
+             const anchor = if (r.rows) |rows| a: {
+@@ -354,7 +366,7 @@ pub const Lanes = struct {
+                 break :a r.follow[rows.len - 1];
+             } else self.value(r.first orelse return error.NoFirstToken);
+             const depth = @min(r.depth, max_held);
+-            reqs[i] = .{ .slot = l.slot, .n = @intCast(n), .anchor = anchor, .out = l.held[0..depth] };
++            reqs[i] = .{ .slot = l.slot, .n = @intCast(n), .anchor = anchor, .out = l.held[0..depth], .keep = keep };
+             held[i] = l;
+         }
+         if (requests.len == 0) return;
+@@ -379,6 +391,9 @@ pub const Lanes = struct {
+     /// The stream left the rounds: its slot is free (its rows stay for the states kept there).
+     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
+         const self = of(ptr);
++        if (self.lanes.getPtr(s)) |l| if (l.pending_rows != null) {
++            _ = self.bind(s, null) catch |err| std.log.err("keeping a leaving stream's window: {s}", .{@errorName(err)});
++        };
+         const kv = self.lanes.fetchRemove(s) orelse return;
+         self.x.release(kv.value.slot) catch |err| std.log.err("releasing slot {d}: {s}", .{ kv.value.slot, @errorName(err) });
+         if (self.lanes.count() == 0) self.x.idle() catch |err| std.log.err("the other ranks' idle step: {s}", .{@errorName(err)});
+-- 
+2.53.0
+

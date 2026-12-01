@@ -1,0 +1,508 @@
+From f67125b3ce4d2229e5691151910fefad8bc723b9 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:45:09 +1100
+Subject: [PATCH 39/42] inkling2: prompt experts under the kernel contract
+
+tf_ink2p_gateup, tf_ink2p_down and tf_ink2p_combine each get a test type and
+a planted control. The fixture routes every row to all 8 experts in its own
+order, so items of 64 and their tails both run. Records from nvcc 13.0 per SM,
+13.3 in pending_133.zig.
+---
+ .../contract/inkling2_experts_records.zig     |   7 +-
+ .../contract/measurements/pending_133.zig     |   3 +
+ zig/tests/cuda/contract_inkling2_experts.zig  |   7 +
+ zig/tests/cuda/contract_inkling2_pexperts.zig | 384 ++++++++++++++++++
+ zig/tests/cuda/contract_limits.zig            |   2 +-
+ 5 files changed, 400 insertions(+), 3 deletions(-)
+ create mode 100644 zig/tests/cuda/contract_inkling2_pexperts.zig
+
+diff --git a/zig/src/core/contract/inkling2_experts_records.zig b/zig/src/core/contract/inkling2_experts_records.zig
+index 536e35245..00991e78c 100644
+--- a/zig/src/core/contract/inkling2_experts_records.zig
++++ b/zig/src/core/contract/inkling2_experts_records.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2's inkling2_experts, inkling2_vision images: every SM's compile records (nvcc 13.0, 13.2, 13.3).
++//! Inkling 2's experts, prompt experts and vision images: every SM's compile records (nvcc 13.0, 13.2, 13.3).
+ const registry = @import("registry.zig");
+ 
+ /// nvcc 13.0's usage (nvcc -cubin per SM at the images' flags); 13.2 pending, 13.3 in measurements/pending_133.zig.
+@@ -6,6 +6,9 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_group", .symbol = "tf_ink2x_group", .image = "inkling2_experts", .threads = 1024, .dynamic = 27648, .min_sm = 80 }, .usage = .{ .{ .regs = 28, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_rows", .symbol = "tf_ink2x_rows", .image = "inkling2_experts", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_wide", .symbol = "tf_ink2x_wide", .image = "inkling2_experts", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 167, .static = 4224, .bound = 128 }, .{ .regs = 165, .static = 4224, .bound = 128 }, .{ .regs = 165, .static = 4224, .bound = 128 }, .{ .regs = 128, .static = 4224, .bound = 128 }, .{ .regs = 128, .static = 4224, .bound = 128 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2_pexperts tf_ink2p_combine", .symbol = "tf_ink2p_combine", .image = "inkling2_pexperts", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 42, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2_pexperts tf_ink2p_down", .symbol = "tf_ink2p_down", .image = "inkling2_pexperts", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 123, .static = 33536, .bound = 256 }, .{ .regs = 123, .static = 33536, .bound = 256 }, .{ .regs = 123, .static = 33536, .bound = 256 }, .{ .regs = 128, .static = 33536, .bound = 256 }, .{ .regs = 128, .static = 33536, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2_pexperts tf_ink2p_gateup", .symbol = "tf_ink2p_gateup", .image = "inkling2_pexperts", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 124, .static = 43264, .bound = 256 }, .{ .regs = 124, .static = 43264, .bound = 256 }, .{ .regs = 124, .static = 43264, .bound = 256 }, .{ .regs = 127, .static = 43264, .bound = 256 }, .{ .regs = 127, .static = 43264, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_vision tf_ink2v_attention", .symbol = "tf_ink2v_attention", .image = "inkling2_vision", .threads = 256, .dynamic = 36864, .min_sm = 80 }, .usage = .{ .{ .regs = 132, .static = 0, .bound = 256 }, .{ .regs = 132, .static = 0, .bound = 256 }, .{ .regs = 132, .static = 0, .bound = 256 }, .{ .regs = 120, .static = 0, .bound = 256 }, .{ .regs = 120, .static = 0, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_vision tf_ink2v_embed", .symbol = "tf_ink2v_embed", .image = "inkling2_vision", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2_vision tf_ink2v_rope", .symbol = "tf_ink2v_rope", .image = "inkling2_vision", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 } }, .later_pending = true },
+@@ -13,5 +16,5 @@ pub const cuda = [_]registry.CudaRecord{
+ };
+ /// nvcc 13.2's, where it differs: none measured (no 13.2 compiler), so later_pending keeps every launch pending.
+ pub const cuda_132 = [_]registry.Override{};
+-/// nvcc 13.3's: none here, as later_pending reads 13.3 from measurements/pending_133.zig (all seven launches).
++/// nvcc 13.3's: none here, as later_pending reads 13.3 from measurements/pending_133.zig (all ten launches).
+ pub const cuda_133 = [_]registry.Override{};
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 50ac06fdc..0e692b215 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -8,6 +8,9 @@ pub const records = [_]Override{
+     .{ .name = "inkling2_experts tf_ink2x_group", .usage = .{ .{ .regs = 28, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 } } },
+     .{ .name = "inkling2_experts tf_ink2x_rows", .usage = .{ .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 } } },
+     .{ .name = "inkling2_experts tf_ink2x_wide", .usage = .{ .{ .regs = 167, .static = 4224, .bound = 128 }, .{ .regs = 165, .static = 4224, .bound = 128 }, .{ .regs = 165, .static = 4224, .bound = 128 }, .{ .regs = 128, .static = 4224, .bound = 128 }, .{ .regs = 128, .static = 4224, .bound = 128 } } },
++    .{ .name = "inkling2_pexperts tf_ink2p_combine", .usage = .{ .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
++    .{ .name = "inkling2_pexperts tf_ink2p_down", .usage = .{ .{ .regs = 123, .static = 33536, .bound = 256 }, .{ .regs = 123, .static = 33536, .bound = 256 }, .{ .regs = 123, .static = 33536, .bound = 256 }, .{ .regs = 128, .static = 33536, .bound = 256 }, .{ .regs = 128, .static = 33536, .bound = 256 } } },
++    .{ .name = "inkling2_pexperts tf_ink2p_gateup", .usage = .{ .{ .regs = 124, .static = 43264, .bound = 256 }, .{ .regs = 124, .static = 43264, .bound = 256 }, .{ .regs = 124, .static = 43264, .bound = 256 }, .{ .regs = 121, .static = 43264, .bound = 256 }, .{ .regs = 121, .static = 43264, .bound = 256 } } },
+     .{ .name = "inkling2_vision tf_ink2v_attention", .usage = .{ .{ .regs = 132, .static = 0, .bound = 256 }, .{ .regs = 132, .static = 0, .bound = 256 }, .{ .regs = 132, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 } } },
+     .{ .name = "inkling2_vision tf_ink2v_embed", .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 } } },
+     .{ .name = "inkling2_vision tf_ink2v_rope", .usage = .{ .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 } } },
+diff --git a/zig/tests/cuda/contract_inkling2_experts.zig b/zig/tests/cuda/contract_inkling2_experts.zig
+index 00673bef4..852f1605d 100644
+--- a/zig/tests/cuda/contract_inkling2_experts.zig
++++ b/zig/tests/cuda/contract_inkling2_experts.zig
+@@ -9,6 +9,7 @@ const ref = @import("contract_minimax_glue_ref.zig");
+ const grouped = @import("contract_inkling2_experts_grouped.zig");
+ const vision = @import("contract_inkling2_experts_vision.zig");
+ const Attention = @import("contract_inkling2_experts_attn.zig").Attention;
++const pe = @import("contract_inkling2_pexperts.zig");
+ 
+ /// Every registration, each control after the kernel it breaks; the gates point at these fields.
+ pub const Set = struct {
+@@ -21,6 +22,7 @@ pub const Set = struct {
+     ropes: [2]ref.Gated(vision.Rope) = undefined,
+     adds: [2]ref.Gated(vision.ScaleAdd) = undefined,
+     attns: [2]Attention = undefined,
++    prompts: [6]@import("contract_inkling2_ops_ref.zig").Gated(pe.Case) = undefined, // Mini's tensor-core prompt experts
+ 
+     pub fn init(set: *Set, gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel)) !void {
+         set.ek = try ink.experts.Kernels.load(gpu.d);
+@@ -35,6 +37,9 @@ pub const Set = struct {
+         for (&set.ropes, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = &set.vk, .swapped = i == 1 } };
+         for (&set.adds, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = &set.vk, .late = i == 1 } };
+         for (&set.attns, 0..) |*x, i| x.* = .{ .rig = rig, .k = &set.vk, .wide = i == 1 };
++        const pf = [6]pe.Form{ .gateup, .gateup, .down, .down, .combine, .combine };
++        const pq = [6]pe.Fault{ .none, .swapped, .none, .short, .none, .short };
++        for (&set.prompts, pf, pq) |*x, f, q| x.* = .{ .rig = rig, .k = .{ .kern = &set.ek, .form = f, .fault = q } };
+         set.live = true;
+         for (&set.groups) |*x| try list.append(a, x.kernel());
+         for (&set.projections) |*x| try list.append(a, x.kernel());
+@@ -42,10 +47,12 @@ pub const Set = struct {
+         for (&set.ropes) |*x| try list.append(a, x.kernel());
+         for (&set.adds) |*x| try list.append(a, x.kernel());
+         for (&set.attns) |*x| try list.append(a, x.kernel());
++        for (&set.prompts) |*x| try list.append(a, x.kernel());
+     }
+ 
+     pub fn deinit(set: *Set) void {
+         if (!set.live) return;
++        for (&set.prompts) |*x| x.deinit();
+         for (&set.attns) |*x| x.deinit();
+         for (&set.adds) |*x| x.deinit();
+         for (&set.ropes) |*x| x.deinit();
+diff --git a/zig/tests/cuda/contract_inkling2_pexperts.zig b/zig/tests/cuda/contract_inkling2_pexperts.zig
+new file mode 100644
+index 000000000..202190f6b
+--- /dev/null
++++ b/zig/tests/cuda/contract_inkling2_pexperts.zig
+@@ -0,0 +1,384 @@
++//! Mini's tensor-core prompt experts (inkling2/prompt_experts.cu) under the contract: gate/up, down, combine.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const ink = @import("inkling2");
++const rig_ = @import("contract_rig.zig");
++const ref = @import("contract_inkling2_ops_ref.zig");
++const xr = @import("contract_inkling2_experts_ref.zig");
++const fwht = @import("contract_inkling2_ops_route.zig").fwht;
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const fmt = core.exl3_format;
++const Iv = ref.Iv;
++const Sums = ref.Sums;
++
++const experts = 8; // the fixture's: every row picks all 8, in a row's own order, so an expert's members are the rows
++const slots = 8;
++const per = 64; // members an item (prompt_experts.cu's PM)
++const had: f64 = @as(f32, 0.08838834764831845); // exl3_decode.cuh's HAD_SCALE, as fp32 holds it
++const gate_cap: f32 = 4;
++const up_cap: f32 = 25;
++const why = "K sums of decoded fp16 weights: no input makes them exact in fp32, so gate 4 proves fp16's miss alone";
++
++fn pickOf(r: usize, s: usize) i32 {
++    return @intCast((3 * s + r) % experts);
++}
++
++/// Every K sum in any order, mma steps rounding by truncation at worst (twice fp32's unit), then the transforms.
++fn kDepth(s: c.Shape) usize {
++    return 2 * (s.k + 16) + 14;
++}
++
++/// Gate/up: (rows, a rank's width 640 or 512, K 2304) on rot_in's rows; down: (rows, 2304, K 640 or 512); combine: K 8.
++pub const Form = enum { gateup, down, combine };
++/// Planted faults: gate/up with the caps swapped, down one item short, combine one slot short.
++pub const Fault = enum { none, swapped, short };
++
++const gu_served = [_]c.Shape{ .{ .rows = 72, .n = 640, .k = 2304 }, .{ .rows = 72, .n = 512, .k = 2304 } };
++const dn_served = [_]c.Shape{ .{ .rows = 72, .n = 2304, .k = 640 }, .{ .rows = 72, .n = 2304, .k = 512 } };
++const cb_served = [_]c.Shape{ .{ .rows = 72, .n = 2304, .k = slots }, .{ .rows = 9, .n = 2304, .k = slots } };
++
++pub fn specOf(form: Form, fault: Fault) c.Spec {
++    const sums: c.Sums = .{ .f16 = 4, .bf16 = 0, .exact = false, .why = why };
++    const members: c.Tile = .{ .size = per };
++    return switch (form) {
++        .gateup => .{
++            .name = if (fault == .swapped) "control: inkling2 pexperts tf_ink2p_gateup with the caps swapped" else "inkling2 pexperts tf_ink2p_gateup (64 members by 128 columns, capped SwiGLU fused)",
++            .accum = .f32,
++            .depth = kDepth,
++            .out = .f16,
++            .tiles = .{ members, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = 128, .step = 128, .min = 128 } },
++            .served = if (fault == .none) &gu_served else gu_served[0..1],
++            .sums = sums,
++        },
++        .down => .{
++            .name = if (fault == .short) "control: inkling2 pexperts tf_ink2p_down launched one item short" else "inkling2 pexperts tf_ink2p_down (64 members by 256 columns, rotation and scales fused)",
++            .accum = .f32,
++            .depth = kDepth,
++            .out = .f32,
++            .tiles = .{ members, .{ .size = 256, .step = 256, .min = 256 }, .{ .size = 32, .step = 32, .min = 32 } },
++            .served = if (fault == .none) &dn_served else dn_served[0..1],
++            .sums = sums,
++        },
++        .combine => .{
++            .name = if (fault == .short) "control: inkling2 pexperts tf_ink2p_combine one slot short" else "inkling2 pexperts tf_ink2p_combine (a row's slots in slot order, fma)",
++            .accum = .f32,
++            .depth = struct {
++                fn d(s: c.Shape) usize {
++                    return s.k;
++                }
++            }.d,
++            .out = .f32,
++            .tiles = .{ .{}, .{ .size = 128, .step = 128, .min = 128 }, .{} },
++            .served = if (fault == .none) &cb_served else cb_served[0..1],
++        },
++    };
++}
++
++fn half(v: f32) u16 {
++    return @bitCast(@as(f16, @floatCast(v)));
++}
++
++fn hv(h: u16) f64 {
++    return @as(f16, @bitCast(h));
++}
++
++/// The product of an input's range and an exact weight: fp16 times fp16 is exact in fp32.
++fn times(x: Iv, w: f64) Iv {
++    const a = x.lo * w;
++    const b = x.hi * w;
++    return .{ .m = x.m * w, .lo = @min(a, b), .hi = @max(a, b) };
++}
++
++/// One K sum: Sums.sum's range without the terms in memory (fp32 spread), else simulated through scratch.
++fn dot(s: Sums, x: []const Iv, w: []const f16, depth: usize, scratch: []Iv, sim: []f64) Iv {
++    if (s.sim != null) {
++        for (scratch[0..x.len], x, w) |*t, v, q| t.* = times(v, q);
++        return s.sum(scratch[0..x.len], depth, sim);
++    }
++    var r = Iv.of(0);
++    var mag: f64 = 0;
++    for (x, w) |v, q| {
++        const t = times(v, q);
++        r.m += t.m;
++        r.lo += t.lo;
++        r.hi += t.hi;
++        mag += @max(@abs(t.lo), @abs(t.hi));
++    }
++    const rad = c.gamma(@floatFromInt(depth), 0x1p-24) * mag + mag * 0x1p-50;
++    return .{ .m = r.m, .lo = r.lo - rad, .hi = r.hi + rad };
++}
++
++/// One projection's or the combine's fixture, the kernel launch as experts.zig makes it, and the float64 ranges.
++pub const Case = struct {
++    kern: *const ink.experts.Kernels,
++    form: Form,
++    fault: Fault = .none,
++    shape: c.Shape = undefined,
++    x: []u16 = &.{}, // fp16: gate/up [2][pairs][k] (gate's rows, then up's), down [pairs][k]
++    y: []f32 = &.{}, // combine: fp32 [pairs][n]
++    wts: []f32 = &.{}, // combine: fp32 [pairs]
++    sv: [3][]u16 = @splat(&.{}), // fp16 [E][n]: svh_g (down: its svh), svh_u, suh_d
++    w: [2][experts][]f16 = @splat(@splat(&.{})), // decoded weights, [n][k] (transposed for the dots)
++    dev: [13]u64 = @splat(0),
++    out: u64 = 0,
++    items: i32 = 0,
++
++    pub const sums = {};
++
++    pub fn spec(self: *const Case) c.Spec {
++        return specOf(self.form, self.fault);
++    }
++
++    pub fn control(self: *const Case) ?g.Gate {
++        return if (self.fault == .none) null else .shapes;
++    }
++
++    pub fn free(self: *Case, a: std.mem.Allocator) void {
++        a.free(self.x);
++        a.free(self.y);
++        a.free(self.wts);
++        for (&self.sv) |*v| a.free(v.*);
++        for (&self.w) |*m| for (m) |*v| a.free(v.*);
++        self.x = &.{};
++        self.y = &.{};
++        self.wts = &.{};
++        self.sv = @splat(&.{});
++        self.w = @splat(@splat(&.{}));
++    }
++
++    fn mats(self: *const Case) usize {
++        return if (self.form == .gateup) 2 else 1;
++    }
++
++    fn valid(self: *const Case, s: c.Shape) bool {
++        if (s.rows == 0 or s.rows > 512 or s.n == 0 or s.k == 0) return false;
++        return switch (self.form) {
++            .gateup => s.n % 128 == 0 and s.k % 128 == 0,
++            .down => s.n % 256 == 0 and s.k % 32 == 0,
++            .combine => s.n % 128 == 0 and s.k == slots,
++        };
++    }
++
++    /// Random: inputs in [-2, 2), scales near the served ones; stress: whole inputs whose fp16 K sums overflow.
++    pub fn prepare(self: *Case, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
++        if (!self.valid(shape)) return false;
++        self.free(a);
++        self.shape = shape;
++        const stress = fill == .stress;
++        const P = shape.rows * slots;
++        if (self.form == .combine) return self.prepareCombine(a, rig, fill, rng);
++        self.x = try a.alloc(u16, self.mats() * P * shape.k);
++        for (self.x) |*v| v.* = half(if (stress) ref.int(rng, -32, 32) * @as(f32, if (self.form == .gateup) 128 else 256) else rng.float(f32) * 4 - 2);
++        if (fill == .nonfinite and P >= 4) {
++            const k = shape.k;
++            const put = [_]f32{ ref.nan, ref.inf, -ref.inf, ref.inf, -ref.inf };
++            const at = [_]usize{ 3, k + 5, 2 * k + 7, 3 * k + 1, 3 * k + 2 };
++            for (put, at) |v, i| self.x[i] = half(v);
++        }
++        const level: f32 = if (stress) 0x1p-10 else 1;
++        const lvl = [3]f32{ 0.02 * level, 0.05 * level, 1 };
++        for (&self.sv, lvl) |*v, l| {
++            v.* = try a.alloc(u16, experts * shape.n);
++            for (v.*) |*h| h.* = half((if (rng.boolean()) l else -l) * (0.75 + 0.5 * rng.float(f32)));
++        }
++        var tables: [2][experts]u64 = undefined;
++        const words = shape.k / 16 * (shape.n / 16) * 64;
++        const tr = try a.alloc(i16, words);
++        defer a.free(tr);
++        for (0..self.mats()) |m| for (0..experts) |e| {
++            for (tr) |*v| v.* = rng.int(i16);
++            tables[m][e] = try rig.input(std.mem.sliceAsBytes(tr));
++            const wq = try a.alloc(f16, shape.k * shape.n);
++            defer a.free(wq);
++            fmt.unpack(.{ .halves = 8 }, .mul1, tr, shape.k / 16, shape.n / 16, wq);
++            self.w[m][e] = try a.alloc(f16, shape.k * shape.n);
++            for (0..shape.k) |k| for (0..shape.n) |n| {
++                self.w[m][e][n * shape.k + k] = wq[k * shape.n + n];
++            };
++        };
++        const pick = try a.alloc(i32, P);
++        defer a.free(pick);
++        for (pick, 0..) |*p, i| p.* = pickOf(i / slots, i % slots);
++        var l = try xr.Lists.init(a, pick, shape.rows);
++        defer l.deinit(a);
++        const it = try a.alloc(i32, 3 * xr.maxItems(P));
++        defer a.free(it);
++        self.items = l.items(shape.rows, per, it);
++        const short: i32 = @intFromBool(self.fault == .short);
++        const xin = try rig.input(std.mem.sliceAsBytes(self.x));
++        const gu = self.form == .gateup;
++        self.dev = .{
++            xin,
++            if (gu) xin + P * shape.k * 2 else xin,
++            try ref.input(rig, &tables[0]),
++            try ref.input(rig, if (gu) &tables[1] else &tables[0]),
++            try ref.input(rig, l.uids),
++            try ref.input(rig, it),
++            try ref.input(rig, &[1]i32{self.items - short}),
++            try ref.input(rig, l.members),
++            try ref.input(rig, self.sv[0]),
++            try ref.input(rig, if (gu) self.sv[1] else self.sv[0]),
++            if (gu) try ref.input(rig, self.sv[2]) else 0,
++            0,
++            0,
++        };
++        self.out = try rig.output(P * shape.n * @as(usize, if (gu) 2 else 4));
++        if (gu) self.dev[11] = self.out else self.dev[12] = self.out;
++        return true;
++    }
++
++    fn prepareCombine(self: *Case, a: std.mem.Allocator, rig: *rig_.Rig, fill: g.Fill, rng: std.Random) !bool {
++        const s = self.shape;
++        const P = s.rows * slots;
++        const stress = fill == .stress;
++        self.y = try a.alloc(f32, P * s.n);
++        for (self.y) |*v| v.* = if (stress) ref.int(rng, 16384, 32767) else rng.float(f32) * 4 - 2;
++        self.wts = try a.alloc(f32, P);
++        for (self.wts) |*v| v.* = if (stress) 1 else 0.05 + 0.25 * rng.float(f32);
++        if (fill == .nonfinite and s.rows >= 2) {
++            self.y[3] = ref.nan;
++            self.y[s.n + 5] = ref.inf;
++            self.y[(slots + 1) * s.n + 7] = ref.inf; // row 1: +Inf + -Inf
++            self.y[(slots + 2) * s.n + 7] = -ref.inf;
++        }
++        self.dev[0] = try ref.input(rig, self.y);
++        self.dev[1] = try ref.input(rig, self.wts);
++        self.out = try rig.output(s.rows * s.n * 4);
++        return true;
++    }
++
++    /// experts.zig's prompt(): the Args words in its add order; the combine as it launches it.
++    pub fn run(self: *Case, rig: *rig_.Rig) !void {
++        const s = self.shape;
++        const b: cuda.Dim3 = .{ .x = 256 };
++        if (self.form == .combine) {
++            var cb: cuda.Args = .{};
++            for ([_]u64{ self.dev[0], self.dev[1], self.out }) |v| cb.add(v);
++            for ([_]usize{ s.n, if (self.fault == .short) slots - 1 else slots }) |v| cb.add(@as(i32, @intCast(v)));
++            return cuda.launch.launch(self.kern.p_combine, .{ .grid = .{ .x = @intCast(s.rows), .y = @intCast(s.n / 128) }, .block = .{ .x = 32 } }, rig.s, &cb);
++        }
++        var a: cuda.Args = .{};
++        for (self.dev) |v| a.add(v);
++        for ([_]usize{ s.k, s.n, s.rows, slots }) |v| a.add(@as(i32, @intCast(v)));
++        a.add(if (self.fault == .swapped) up_cap else gate_cap);
++        a.add(if (self.fault == .swapped) gate_cap else up_cap);
++        const P = s.rows * slots;
++        const gy: u32 = @intCast((P + per - 1) / per + @min(P, experts));
++        const gu = self.form == .gateup;
++        const grid: cuda.Dim3 = .{ .x = @intCast(s.n / @as(usize, if (gu) 128 else 256)), .y = gy };
++        try cuda.launch.launch(if (gu) self.kern.p_gateup else self.kern.p_down, .{ .grid = grid, .block = b }, rig.s, &a);
++    }
++
++    pub fn count(self: *const Case) usize {
++        return (if (self.form == .combine) self.shape.rows else self.shape.rows * slots) * self.shape.n;
++    }
++
++    fn sc(self: *const Case, i: usize, e: usize, col: usize, n: usize) Iv {
++        return Iv.of(hv(self.sv[i][e * n + col]));
++    }
++
++    pub fn solve(self: *const Case, a: std.mem.Allocator, s: Sums, out: []Iv) !void {
++        return switch (self.form) {
++            .gateup => self.solveGateup(a, s, out),
++            .down => self.solveDown(a, s, out),
++            .combine => self.solveCombine(s, out),
++        };
++    }
++
++    fn solveGateup(self: *const Case, a: std.mem.Allocator, s: Sums, out: []Iv) !void {
++        const sh = self.shape;
++        const k = sh.k;
++        const n = sh.n;
++        const P = sh.rows * slots;
++        const buf = try a.alloc(Iv, 3 * k);
++        defer a.free(buf);
++        const sim = try a.alloc(f64, k);
++        defer a.free(sim);
++        const later = ref.later(s);
++        var gv: [128]Iv = undefined;
++        var uv: [128]Iv = undefined;
++        for (0..sh.rows) |r| for (0..slots) |q| {
++            const e: usize = @intCast(pickOf(r, q));
++            const p = r * slots + q;
++            for (0..2) |m| for (buf[m * k ..][0..k], self.x[(m * P + p) * k ..][0..k]) |*x, h| {
++                x.* = Iv.of(hv(h));
++            };
++            for (0..n / 128) |b| {
++                for (0..128) |j| {
++                    const col = (b * 128 + j) * k;
++                    gv[j] = dot(later, buf[0..k], self.w[0][e][col..][0..k], kDepth(sh), buf[2 * k ..], sim);
++                    uv[j] = dot(later, buf[k .. 2 * k], self.w[1][e][col..][0..k], kDepth(sh), buf[2 * k ..], sim);
++                }
++                fwht(later, &gv);
++                fwht(later, &uv);
++                for (&gv, uv, 0..) |*x, uw, j| {
++                    const col = b * 128 + j;
++                    const gg = x.mul(Iv.of(had)).mul(self.sc(0, e, col, n));
++                    const u = uw.mul(Iv.of(had)).mul(self.sc(1, e, col, n));
++                    const act = Iv.of(gate_cap).mul(ref.tanh(gg.div(Iv.of(gate_cap)))).mul(gg.sigmoid()).mul(Iv.of(up_cap)).mul(ref.tanh(u.div(Iv.of(up_cap))));
++                    x.* = act.mul(self.sc(2, e, col, n));
++                }
++                fwht(later, &gv);
++                for (gv, 0..) |x, j| out[p * n + b * 128 + j] = ref.half(x.mul(Iv.of(had)));
++            }
++        };
++    }
++
++    fn solveDown(self: *const Case, a: std.mem.Allocator, s: Sums, out: []Iv) !void {
++        const sh = self.shape;
++        const k = sh.k;
++        const n = sh.n;
++        const buf = try a.alloc(Iv, 2 * k);
++        defer a.free(buf);
++        const sim = try a.alloc(f64, k);
++        defer a.free(sim);
++        const later = ref.later(s);
++        var v: [128]Iv = undefined;
++        for (0..sh.rows * slots) |p| {
++            const e: usize = @intCast(pickOf(p / slots, p % slots));
++            for (buf[0..k], self.x[p * k ..][0..k]) |*x, h| x.* = Iv.of(hv(h));
++            for (0..n / 128) |b| {
++                for (&v, 0..) |*x, j| x.* = dot(later, buf[0..k], self.w[0][e][(b * 128 + j) * k ..][0..k], kDepth(sh), buf[k..], sim);
++                fwht(later, &v);
++                for (v, 0..) |x, j| out[p * n + b * 128 + j] = x.mul(Iv.of(had)).mul(self.sc(0, e, b * 128 + j, n));
++            }
++        }
++    }
++
++    /// fmaf(w, y, acc) slot after slot from 0: the product exact in float64, one rounding an add.
++    fn solveCombine(self: *const Case, s: Sums, out: []Iv) !void {
++        const sh = self.shape;
++        for (0..sh.rows) |r| for (0..sh.n) |col| {
++            var acc = Iv.of(0);
++            for (0..slots) |q| {
++                const p = r * slots + q;
++                acc = ref.step(s, acc, Iv.of(@as(f64, self.wts[p]) * @as(f64, self.y[p * sh.n + col])), false);
++            }
++            out[r * sh.n + col] = acc;
++        };
++    }
++};
++
++test "pexperts contract: the fixture's picks are 8 distinct experts a row, items cover every member" {
++    for (0..72) |r| {
++        var seen: [experts]bool = @splat(false);
++        for (0..slots) |q| {
++            const e: usize = @intCast(pickOf(r, q));
++            try std.testing.expect(!seen[e]);
++            seen[e] = true;
++        }
++    }
++    const a = std.testing.allocator;
++    const pick = try a.alloc(i32, 72 * slots);
++    defer a.free(pick);
++    for (pick, 0..) |*p, i| p.* = pickOf(i / slots, i % slots);
++    var l = try xr.Lists.init(a, pick, 72);
++    defer l.deinit(a);
++    const it = try a.alloc(i32, 3 * xr.maxItems(pick.len));
++    defer a.free(it);
++    try std.testing.expectEqual(@as(i32, 2 * experts), l.items(72, per, it));
++    try std.testing.expect(kDepth(gu_served[0]) > 2 * 2304);
++}
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 0123221ae..0d58cc42e 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -32,7 +32,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "nemo_audio", "moss_image", "idol", "idol_decoder", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     if (std.mem.eql(u8, name, "contract_controls")) return if (options.controls) &controls.bytes else &.{};
+     return error.UnknownContractImage;
+-- 
+2.53.0
+

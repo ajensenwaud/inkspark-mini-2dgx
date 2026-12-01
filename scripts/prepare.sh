@@ -56,4 +56,9 @@ done
 log "copying the build to the worker ($TF_DIR/zig-out)"
 ssh "$WORKER" "mkdir -p '$TF_DIR'" </dev/null
 rsync -a --delete "$TF_DIR/zig-out/" "$WORKER:$TF_DIR/zig-out/"
-log "built tree $tree in $TF_DIR/zig-out on both nodes: scripts/fetch_pack.sh, then ./start.sh"
+log "built tree $tree in $TF_DIR/zig-out on both nodes"
+
+# 5. the DFlash2 drafter, pinned and checked on both nodes (DRAFTER=dspark or 0 skips it)
+cd "$RECIPE"
+[[ "$DRAFTER" != dflash2 ]] || scripts/fetch_dflash2.sh
+log "next: scripts/fetch_pack.sh, then ./start.sh"

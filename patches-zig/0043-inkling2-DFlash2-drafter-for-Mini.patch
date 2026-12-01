@@ -1,0 +1,2237 @@
+From dd84e320d91030dabaa6e25a4c92ee02b7c6c808 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:33:18 +1100
+Subject: [PATCH 43/45] inkling2: DFlash2 drafter for Mini
+
+TF_INKLING2_DFLASH2 names the folder of incoai/Inkling-2-Mini-DFlash2;
+it replaces the pack's DSpark head on Mini, and Small keeps DSpark. The
+drafter's five layers sit whole on each rank with NVFP4 projections and
+draft one 8-row block a stream in one batched pass. Each rank scores its
+share of a 64K hot vocabulary from the 8-bit head and gathers its 16
+best; every rank then picks the same drafts on the host. The target
+verifies every draft, so greedy replies are unchanged.
+
+The pass costs 2.27, 2.56, 3.46 and 5.52 ms at 1, 2, 4 and 8 streams on
+the pair, graphed. Its conv kernel is under the contract with a control.
+
+After MiaAI-Lab's patches 0018, 0021, 0027 and 0032: tonyd2wild's NVFP4
+DFlash2 port, and knapcio's hot-vocabulary list after FR-Spec.
+---
+ zig/build/cuda_kernels.zig                   |   1 +
+ zig/kernels/cuda/inkling2/dflash.cu          |  27 ++
+ zig/src/cuda/kernels.zig                     |   1 +
+ zig/src/families/inkling2/dflash.zig         | 308 ++++++++++++++
+ zig/src/families/inkling2/dflash_chances.zig |  58 +++
+ zig/src/families/inkling2/dflash_hot.bin     | Bin 0 -> 25008 bytes
+ zig/src/families/inkling2/dflash_hot.zig     |  19 +
+ zig/src/families/inkling2/dflash_pick.zig    | 114 ++++++
+ zig/src/families/inkling2/dflash_run.zig     | 398 +++++++++++++++++++
+ zig/src/families/inkling2/drafts.zig         | 154 +++++++
+ zig/src/families/inkling2/engine.zig         |  94 +----
+ zig/src/families/inkling2/engine_images.zig  |   2 +-
+ zig/src/families/inkling2/engine_multi.zig   |   7 +-
+ zig/src/families/inkling2/engine_timing.zig  |   2 +-
+ zig/src/families/inkling2/inkling2.zig       |  12 +
+ zig/src/families/inkling2/lanes.zig          |  48 ++-
+ zig/src/families/inkling2/native.zig         |   6 +-
+ zig/src/platform/environment.zig             |   3 +
+ zig/src/platform/environment_test.zig        |   3 +
+ zig/tests/cuda/contract_inkling2.zig         |   4 +
+ zig/tests/cuda/contract_inkling2_dflash.zig  | 135 +++++++
+ zig/tests/cuda/contract_limits.zig           |   2 +-
+ 22 files changed, 1304 insertions(+), 94 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/dflash.cu
+ create mode 100644 zig/src/families/inkling2/dflash.zig
+ create mode 100644 zig/src/families/inkling2/dflash_chances.zig
+ create mode 100644 zig/src/families/inkling2/dflash_hot.bin
+ create mode 100644 zig/src/families/inkling2/dflash_hot.zig
+ create mode 100644 zig/src/families/inkling2/dflash_pick.zig
+ create mode 100644 zig/src/families/inkling2/dflash_run.zig
+ create mode 100644 zig/src/families/inkling2/drafts.zig
+ create mode 100644 zig/tests/cuda/contract_inkling2_dflash.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 92c866948..c72321004 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -175,6 +175,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "inkling2_loop", .src = "inkling2/loop", .flags = glue }, // ours: Inkling 2 Mini's loop messages and gates
+     .{ .name = "inkling2_pfa2", .src = "inkling2/prompt_fa2", .flags = &.{"-O3"} }, // ours: Mini's E2 prompt attention
+     .{ .name = "inkling2_ploop", .src = "inkling2/loop_prompt", .flags = glue }, // ours: Mini's E2 prompt loop kernels
++    .{ .name = "inkling2_dflash", .src = "inkling2/dflash", .flags = glue }, // ours: Inkling 2 Mini's DFlash2 convs
+     .{ .name = "glm_quant", .flags = torch_ops }, // ours: GLM's draft-only weight quantizers, torch at load in the Python family
+     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5
+     .{ .name = "exl3_experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/experts.cu's device code, tensorfold_exl3_experts
+diff --git a/zig/kernels/cuda/inkling2/dflash.cu b/zig/kernels/cuda/inkling2/dflash.cu
+new file mode 100644
+index 000000000..1b27daa07
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/dflash.cu
+@@ -0,0 +1,27 @@
++// Inkling 2 Mini's DFlash2 two-tap dynamic convs at any width (glm_dflash.cu's run the rest; its conv is GLM's width).
++#include <cuda_bf16.h>
++#include <stdint.h>
++
++namespace ink2f {
++constexpr int kBlock = 8;
++constexpr int kGroup = 16;  // channels sharing one dynamic tap weight
++
++__device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }
++__device__ __forceinline__ __nv_bfloat16 tobf(float x) { return __float2bfloat16_rn(x); }
++}  // namespace ink2f
++
++// y[t] = (base[0] + dyn[t][which][0][g]) * z[t] + (base[1] + dyn[t][which][1][g]) * z[t - 1]; stored, or added.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_dfl_conv(const __nv_bfloat16* __restrict__ z, const __nv_bfloat16* __restrict__ dyn,
++                                                                   int which, const __nv_bfloat16* __restrict__ base,
++                                                                   __nv_bfloat16* __restrict__ out, int add, int C) {
++    using namespace ink2f;
++    const int r = blockIdx.x, t = r % kBlock, groups = C / kGroup;
++    const __nv_bfloat16* dr = dyn + (long long)r * 4 * groups + which * 2 * groups;
++    for (int c = threadIdx.x; c < C; c += blockDim.x) {
++        const int g = c / kGroup;
++        float y = (bf(base[c]) + bf(dr[g])) * bf(z[(long long)r * C + c]);
++        if (t > 0) y += (bf(base[C + c]) + bf(dr[groups + g])) * bf(z[(long long)(r - 1) * C + c]);
++        __nv_bfloat16* o = out + (long long)r * C + c;
++        *o = add ? tobf(bf(*o) + bf(tobf(y))) : tobf(y);
++    }
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index d4eac1353..cb4934e30 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -123,6 +123,7 @@ pub const inkling2_vision: []const u8 = if (available) &Blob("fatbin_inkling2_vi
+ pub const inkling2_loop: []const u8 = if (available) &Blob("fatbin_inkling2_loop").bytes else &.{};
+ pub const inkling2_pfa2: []const u8 = if (available) &Blob("fatbin_inkling2_pfa2").bytes else &.{};
+ pub const inkling2_ploop: []const u8 = if (available) &Blob("fatbin_inkling2_ploop").bytes else &.{};
++pub const inkling2_dflash: []const u8 = if (available) &Blob("fatbin_inkling2_dflash").bytes else &.{};
+ pub const glm_quant: []const u8 = if (available) &Blob("fatbin_glm_quant").bytes else &.{};
+ pub const glm_vision: []const u8 = if (available) &Blob("fatbin_glm_vision").bytes else &.{};
+ pub const glm_mm: []const u8 = if (available) &Blob("fatbin_glm_mm").bytes else &.{};
+diff --git a/zig/src/families/inkling2/dflash.zig b/zig/src/families/inkling2/dflash.zig
+new file mode 100644
+index 000000000..4d582e4b0
+--- /dev/null
++++ b/zig/src/families/inkling2/dflash.zig
+@@ -0,0 +1,308 @@
++//! Inkling 2 Mini's DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2): config, layers, each rank's head rows as NVFP4.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const weights = @import("weights.zig");
++const quant = @import("dspark_quant.zig");
++const hot = @import("dflash_hot.zig");
++
++const env = @import("sys").environment;
++
++/// The target's tapped visits, in the order fc's input concatenates them (DSpark's taps).
++pub const taps = [_]u32{ 5, 23, 41, 48 };
++pub const hidden = 2304;
++pub const layers_n = 5;
++pub const q_heads = 32;
++pub const kv_heads = 8;
++pub const head_dim = 128;
++pub const q_width = q_heads * head_dim;
++pub const kv_width = kv_heads * head_dim;
++pub const qkv_width = q_width + 2 * kv_width;
++pub const inter = 6912;
++pub const group = 16;
++pub const dyn_width = 2 * 2 * (hidden / group); // the conv projections' [input/output][tap][group]
++pub const rank = 256;
++pub const top = 16;
++/// A block's rows (the pending token and seven masks) and the drafts it offers.
++pub const block = 8;
++pub const depth = block - 1;
++/// Every layer's sliding window, and a ring's slots (glm_dflash.cu's WIN).
++pub const window = 2048;
++pub const mask_token: u32 = 200056;
++pub const theta: f32 = 10000;
++pub const eps: f32 = 1e-6;
++pub const cap: f32 = 30; // the selector's soft cap ("after_correction")
++pub const row_bytes = taps.len * hidden * 2;
++
++/// A stream's context ring: K then V of every layer, a window of positions each (glm_dflash.cu's layout).
++pub const ring_bytes: usize = layers_n * 2 * window * kv_width * 2;
++
++/// TF_INKLING2_DFLASH2: the drafter's folder, or null (the pack's DSpark drafts, if it ships one).
++pub fn folder() !?[]const u8 {
++    comptime env.registered("TF_INKLING2_DFLASH2");
++    return env.path("TF_INKLING2_DFLASH2", (env.Process{}).get("TF_INKLING2_DFLASH2"));
++}
++
++/// TF_INKLING2_DFLASH2_HOT=0: the head copy holds every row; default 1, the 64K hot rows (knapcio's list).
++fn hotOn() !bool {
++    comptime env.registered("TF_INKLING2_DFLASH2_HOT");
++    return try env.read(u64, "TF_INKLING2_DFLASH2_HOT", 1) == 1;
++}
++
++pub const Layer = struct {
++    qkv: cuda.qmmf.Weight, // [q | k | v][H]
++    kv: cuda.qmmf.Weight, // [k | v][H]: the context rows'
++    o: cuda.qmmf.Weight,
++    gu: cuda.qmmf.Weight, // [gate | up][H]
++    down: cuda.qmmf.Weight,
++    a_proj: cuda.qmmf.Weight, // attention_conv.kernel_projection
++    m_proj: cuda.qmmf.Weight, // mlp_conv.kernel_projection
++    in_norm: u64,
++    post_norm: u64,
++    q_norm: u64,
++    k_norm: u64,
++    a_base: u64, // bf16 [2][2][H]
++    m_base: u64,
++};
++
++pub const Weights = struct {
++    layers: [layers_n]Layer = undefined,
++    fc: cuda.qmmf.Weight = undefined,
++    hproj: cuda.qmmf.Weight = undefined, // the selector's hidden projection, bf16 (fp32 out)
++    hnorm: u64 = 0,
++    norm: u64 = 0,
++    head: cuda.qmmf.Weight = undefined, // this rank's NVFP4 copy of its head rows (the hot ones, or all)
++    cols: []u32 = &.{}, // every rank's head rows' token ids, rank after rank
++    first: [2]usize = .{ 0, 0 }, // where each rank's rows start in cols
++    pred: []u16 = &.{}, // the selector's codebooks, bf16 [vocab][rank] on the host (16 rows a draft)
++    succ: []u16 = &.{},
++    fp4: bool = false,
++    bufs: std.ArrayList(cuda.DeviceBuffer) = .empty,
++    bytes: u64 = 0,
++
++    pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
++        for (w.bufs.items) |*b| b.free();
++        w.bufs.deinit(gpa);
++        for ([_][]u16{ w.pred, w.succ }) |x| gpa.free(x);
++        gpa.free(w.cols);
++    }
++
++    fn put(w: *Weights, gpa: std.mem.Allocator, d: *const cuda.Driver, bytes: []const u8) !u64 {
++        var b = try cuda.DeviceBuffer.fromHost(d, bytes);
++        errdefer b.free();
++        try w.bufs.append(gpa, b);
++        w.bytes += b.len;
++        return b.ptr;
++    }
++
++    /// bf16 [n][k] rows as a lane weight: NVFP4 (quantised here) or bf16.
++    fn pack(w: *Weights, gpa: std.mem.Allocator, d: *const cuda.Driver, host: []const u16, n: usize, k: usize, fp4: bool) !cuda.qmmf.Weight {
++        if (fp4) {
++            var q = try quant.quantise(gpa, host, n, k);
++            defer q.deinit(gpa);
++            const words = try gpa.alloc(u32, cuda.nvfp4.padded(n) / 64 * (k / cuda.nvfp4.group) * 512);
++            defer gpa.free(words);
++            const tiles = try gpa.alloc(u8, cuda.nvfp4.padded(n) * (k / 16));
++            defer gpa.free(tiles);
++            cuda.nvfp4.packWords(words, q.codes, n, k);
++            cuda.nvfp4.packScales(tiles, q.scales, n, k);
++            const wp = try w.put(gpa, d, std.mem.sliceAsBytes(words));
++            return cuda.nvfp4.weight(wp, try w.put(gpa, d, tiles), q.global, n, k);
++        }
++        const tiles = try gpa.alloc(u16, (n + 127) / 128 * 128 * k);
++        defer gpa.free(tiles);
++        @memset(tiles, 0);
++        cuda.qmmf.packBf16(tiles, host, n, k);
++        return cuda.modelopt.bf16Weight(try w.put(gpa, d, std.mem.sliceAsBytes(tiles)), n, k);
++    }
++};
++
++/// The drafter's config.json must be the DFlash2 draft this engine serves.
++pub fn admit(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
++    const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++    defer gpa.free(path);
++    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return error.DFlash2MissingFile;
++    defer gpa.free(text);
++    const p = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
++    defer p.deinit();
++    if (p.value != .object) return error.UnsupportedDFlash2Config;
++    const o = p.value.object;
++    const dcv = o.get("dflash_config") orelse return error.UnsupportedDFlash2Config;
++    if (dcv != .object) return error.UnsupportedDFlash2Config;
++    const dc = dcv.object;
++    var ok = is(o, "hidden_size", hidden) and is(o, "num_hidden_layers", layers_n) and is(o, "num_attention_heads", q_heads) and
++        is(o, "num_key_value_heads", kv_heads) and is(o, "head_dim", head_dim) and is(o, "intermediate_size", inter) and
++        is(o, "sliding_window", window) and near(o, "rms_norm_eps", eps) and is(dc, "block_size", block) and
++        is(dc, "mask_token_id", mask_token) and is(dc, "selector_top_k", top) and is(dc, "selector_rank", rank) and
++        is(dc, "conv_kernel_size", 2) and is(dc, "conv_group_size", group) and near(dc, "final_logit_softcapping", cap);
++    if (o.get("rope_parameters")) |rp| {
++        if (rp != .object or !near(rp.object, "rope_theta", theta)) ok = false;
++    } else ok = false;
++    if (dc.get("selector_softcap_mode")) |m| {
++        if (m != .string or !std.mem.eql(u8, m.string, "after_correction")) ok = false;
++    }
++    const tv = dc.get("target_layer_ids") orelse return error.UnsupportedDFlash2Config;
++    if (tv != .array or tv.array.items.len != taps.len) return error.UnsupportedDFlash2Config;
++    for (tv.array.items, taps) |t, want| ok = ok and t == .integer and t.integer == want;
++    if (!ok) return error.UnsupportedDFlash2Config;
++}
++
++fn is(o: std.json.ObjectMap, key: []const u8, want: i64) bool {
++    const v = o.get(key) orelse return false;
++    return v == .integer and v.integer == want;
++}
++
++fn near(o: std.json.ObjectMap, key: []const u8, want: f32) bool {
++    const v = o.get(key) orelse return false;
++    const x: f64 = switch (v) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => return false,
++    };
++    return @abs(x - want) <= 1e-6 * @abs(@as(f64, want));
++}
++
++const Loader = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    w: *Weights,
++    ck: *core.Checkpoint,
++    buf: [96]u8 = undefined,
++
++    fn get(L: *Loader, comptime fmt: []const u8, args: anytype, dims: []const usize) !core.checkpoint.Tensor {
++        const name = try std.fmt.bufPrint(&L.buf, fmt, args);
++        const t = L.ck.get(name) catch {
++            std.log.err("inkling2 DFlash2: model.safetensors has no {s}", .{name});
++            return error.DFlash2MissingTensor;
++        };
++        if (!t.is(.bf16, dims)) {
++            std.log.err("inkling2 DFlash2: {s} is not bf16{any}", .{ name, dims });
++            return error.DFlash2TensorShape;
++        }
++        return t;
++    }
++
++    fn raw(L: *Loader, comptime fmt: []const u8, args: anytype, dims: []const usize) !u64 {
++        return L.w.put(L.gpa, L.d, (try L.get(fmt, args, dims)).bytes);
++    }
++
++    /// The parts' rows stacked as one [sum n][k] weight.
++    fn lane(L: *Loader, parts: []const core.checkpoint.Tensor, fp4: bool) !cuda.qmmf.Weight {
++        const k = parts[0].dim(1);
++        var n: usize = 0;
++        for (parts) |p| n += p.dim(0);
++        const host = try L.gpa.alloc(u16, n * k);
++        defer L.gpa.free(host);
++        var at: usize = 0;
++        for (parts) |p| {
++            @memcpy(std.mem.sliceAsBytes(host[at..][0 .. p.dim(0) * k]), p.bytes[0 .. p.dim(0) * k * 2]);
++            at += p.dim(0) * k;
++        }
++        return L.w.pack(L.gpa, L.d, host, n, k, fp4);
++    }
++};
++
++/// The drafter's weights on this rank: its layers whole (NVFP4 when `fp4`), its head rows' copy, the codebooks.
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, s: cuda.Stream, dir: []const u8, t: *const weights.Weights, fp4: bool) !Weights {
++    try admit(gpa, io, dir);
++    const c = &t.config;
++    if (c.hidden != hidden or c.real_vocab <= mask_token) return error.UnsupportedDFlash2Config;
++    var ck: core.Checkpoint = .{ .gpa = gpa, .io = io };
++    defer ck.close();
++    ck.add(dir, "model.safetensors") catch return error.DFlash2MissingFile;
++    var w: Weights = .{ .fp4 = fp4 };
++    errdefer w.deinit(gpa);
++    var L: Loader = .{ .gpa = gpa, .d = d, .w = &w, .ck = &ck };
++    const H = hidden;
++    const pre = "layers.{d}.";
++    for (&w.layers, 0..) |*l, i| {
++        const q = try L.get(pre ++ "self_attn.q_proj.weight", .{i}, &.{ q_width, H });
++        const k = try L.get(pre ++ "self_attn.k_proj.weight", .{i}, &.{ kv_width, H });
++        const v = try L.get(pre ++ "self_attn.v_proj.weight", .{i}, &.{ kv_width, H });
++        const g = try L.get(pre ++ "mlp.gate_proj.weight", .{i}, &.{ inter, H });
++        const u = try L.get(pre ++ "mlp.up_proj.weight", .{i}, &.{ inter, H });
++        l.* = .{
++            .qkv = try L.lane(&.{ q, k, v }, fp4),
++            .kv = try L.lane(&.{ k, v }, fp4),
++            .o = try L.lane(&.{try L.get(pre ++ "self_attn.o_proj.weight", .{i}, &.{ H, q_width })}, fp4),
++            .gu = try L.lane(&.{ g, u }, fp4),
++            .down = try L.lane(&.{try L.get(pre ++ "mlp.down_proj.weight", .{i}, &.{ H, inter })}, fp4),
++            .a_proj = try L.lane(&.{try L.get(pre ++ "attention_conv.kernel_projection.weight", .{i}, &.{ dyn_width, H })}, fp4),
++            .m_proj = try L.lane(&.{try L.get(pre ++ "mlp_conv.kernel_projection.weight", .{i}, &.{ dyn_width, H })}, fp4),
++            .in_norm = try L.raw(pre ++ "input_layernorm.weight", .{i}, &.{H}),
++            .post_norm = try L.raw(pre ++ "post_attention_layernorm.weight", .{i}, &.{H}),
++            .q_norm = try L.raw(pre ++ "self_attn.q_norm.weight", .{i}, &.{head_dim}),
++            .k_norm = try L.raw(pre ++ "self_attn.k_norm.weight", .{i}, &.{head_dim}),
++            .a_base = try L.raw(pre ++ "attention_conv.base_kernel", .{i}, &.{ 2, 2, H }),
++            .m_base = try L.raw(pre ++ "mlp_conv.base_kernel", .{i}, &.{ 2, 2, H }),
++        };
++        ck.release();
++    }
++    w.fc = try L.lane(&.{try L.get("fc.weight", .{}, &.{ H, taps.len * H })}, fp4);
++    w.hproj = try L.lane(&.{try L.get("candidate_selector.hidden_projection.weight", .{}, &.{ rank, H })}, false);
++    w.hnorm = try L.raw("hidden_norm.weight", .{}, &.{H});
++    w.norm = try L.raw("norm.weight", .{}, &.{H});
++    const real: usize = c.real_vocab; // every rank walks the same path (the engine tools' ranks run one loop)
++    inline for (.{ "pred", "succ" }, .{ "predecessor", "successor" }) |f, name| {
++        const b = ck.get("candidate_selector." ++ name ++ "_codebook") catch return error.DFlash2MissingTensor;
++        if (b.dtype != .bf16 or b.rank != 2 or b.dim(1) != rank or b.dim(0) < real) return error.DFlash2TensorShape;
++        @field(w, f) = try gpa.dupe(u16, @as([]const u16, @alignCast(std.mem.bytesAsSlice(u16, b.bytes)))[0 .. real * rank]);
++    }
++
++    ck.release();
++    try headCopy(gpa, d, dense, s, t, &w, try hotOn());
++    return w;
++}
++
++/// Each rank's head rows' ids in `w.cols`; this rank's rows decoded from the 8-bit head (identity rows), as NVFP4.
++fn headCopy(gpa: std.mem.Allocator, d: *const cuda.Driver, dense: *cuda.exl3.Dense, s: cuda.Stream, t: *const weights.Weights, w: *Weights, hot_only: bool) !void {
++    const sh = t.share;
++    const real: usize = t.config.real_vocab;
++    var cols: std.ArrayList(u32) = .empty;
++    defer cols.deinit(gpa);
++    for (0..sh.world) |q| {
++        const span = (try @import("shard.zig").Share.of(&t.config, t.padded_vocab, q, sh.world)).vocab;
++        w.first[q] = cols.items.len;
++        for (span.lo..@min(span.hi, real)) |id| if (!hot_only or hot.has(id)) try cols.append(gpa, @intCast(id));
++    }
++    w.cols = try cols.toOwnedSlice(gpa);
++    const mine = w.cols[w.first[sh.rank]..if (sh.rank + 1 < sh.world) w.first[sh.rank + 1] else w.cols.len];
++    const H = hidden;
++    const nv = sh.vocab.len();
++    const host = try gpa.alloc(u16, mine.len * H);
++    defer gpa.free(host);
++    const step = 64;
++    var x = try cuda.DeviceBuffer.alloc(d, step * H * 2);
++    defer x.free();
++    var y = try cuda.DeviceBuffer.alloc(d, step * nv * 4);
++    defer y.free();
++    const eye = try gpa.alloc(u16, step * H);
++    defer gpa.free(eye);
++    const out = try gpa.alloc(f32, step * nv);
++    defer gpa.free(out);
++    var c0: usize = 0;
++    while (c0 < H) : (c0 += step) {
++        @memset(eye, 0);
++        for (0..step) |j| eye[j * H + c0 + j] = 0x3f80; // bf16 1.0: row j picks input column c0 + j
++        try x.upload(0, std.mem.sliceAsBytes(eye));
++        try dense.decode(s, t.head, x.ptr, .bf16, step, y.ptr, .f32);
++        try s.synchronize();
++        try y.download(0, std.mem.sliceAsBytes(out));
++        for (mine, 0..) |id, r| for (0..step) |j| {
++            host[r * H + c0 + j] = tobf(out[j * nv + (id - sh.vocab.lo)]);
++        };
++    }
++    w.head = try w.pack(gpa, d, host, mine.len, H, true);
++}
++
++pub fn tobf(f: f32) u16 {
++    const u: u32 = @bitCast(f);
++    return @intCast((u + 0x7fff + ((u >> 16) & 1)) >> 16);
++}
++
++test "dflash: a ring holds a window of every layer's K and V; the conv projections' width" {
++    try std.testing.expectEqual(@as(usize, 5 * 2 * 2048 * 1024 * 2), ring_bytes);
++    try std.testing.expectEqual(@as(usize, 576), dyn_width);
++    try std.testing.expectEqual(@as(usize, 4 * 2304 * 2), row_bytes);
++    try std.testing.expectEqual(@as(u16, 0x3f80), tobf(1.0));
++}
+diff --git a/zig/src/families/inkling2/dflash_chances.zig b/zig/src/families/inkling2/dflash_chances.zig
+new file mode 100644
+index 000000000..478ad3cb0
+--- /dev/null
++++ b/zig/src/families/inkling2/dflash_chances.zig
+@@ -0,0 +1,58 @@
++//! DFlash2's draft chances for the round planner: the selector's own, calibrated by what landed (lanes' Landing).
++const std = @import("std");
++const lanes = @import("lanes");
++
++const env = @import("sys").environment;
++
++pub const Chances = struct {
++    on: bool = false, // chances for a lone stream
++    shared: bool = false, // and for every stream of a shared round
++    landing: lanes.draft_tree.Landing = .{},
++
++    /// TF_INKLING2_DFLASH2_CHANCES: 0 off (the depth rule's per-depth rates), 1 a lone stream only, 2 every stream.
++    pub fn init() !Chances {
++        comptime env.registered("TF_INKLING2_DFLASH2_CHANCES");
++        const v = try env.read(u64, "TF_INKLING2_DFLASH2_CHANCES", 1);
++        return .{ .on = v >= 1, .shared = v >= 2 };
++    }
++
++    /// A window's `verified` drafts (their chances) against its `kept` rows: each draft up to the first miss counts.
++    pub fn observe(c: *Chances, sampled: bool, chances: []const f64, verified: usize, kept: usize) void {
++        for (chances[0..@min(verified, chances.len)], 0..) |p, i| {
++            const landed = i + 1 < kept;
++            c.landing.observe(sampled, own(p), landed);
++            if (!landed) break;
++        }
++    }
++
++    /// Each held draft's chance of landing, its predecessors' included; false when the planner should use its rates.
++    pub fn give(c: *const Chances, sampled: bool, streams: usize, chances: []const f64, out: []f64) bool {
++        if (!c.on or (streams > 1 and !c.shared) or out.len > chances.len) return false;
++        var run: f64 = 1;
++        for (out, chances[0..out.len]) |*o, p| {
++            run *= c.landing.chance(sampled, own(p));
++            o.* = run;
++        }
++        return true;
++    }
++};
++
++/// A chance as the Landing table bins it: its log, at most 0; none (or not finite) is far below every bin's edge.
++fn own(p: f64) f64 {
++    if (!(p > 0) or !std.math.isFinite(p)) return -20;
++    return @log(@min(p, 1));
++}
++
++test "dflash chances: landed drafts raise a bin's chance, a miss stops the count" {
++    var c: Chances = .{ .on = true };
++    const ps = [_]f64{ 0.9, 0.9, 0.9 };
++    for (0..20) |_| c.observe(false, &ps, 3, 4); // all three landed
++    var out: [3]f64 = undefined;
++    try std.testing.expect(c.give(false, 1, &ps, &out));
++    try std.testing.expect(out[0] > 0.9 and out[2] < out[0]);
++    try std.testing.expect(!c.give(false, 2, &ps, &out)); // a shared round keeps the rates
++    var d: Chances = .{ .on = true };
++    for (0..20) |_| d.observe(false, &ps, 3, 1); // the first missed: the others were never judged
++    try std.testing.expect(d.give(false, 1, &ps, &out));
++    try std.testing.expect(out[0] < 0.2);
++}
+diff --git a/zig/src/families/inkling2/dflash_hot.bin b/zig/src/families/inkling2/dflash_hot.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..b75400bfb4459455fe29b26039904269f1a69da4
+GIT binary patch
+literal 25008
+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%0AYY-<`4kTc_k2UhfV`ZTj!o
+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
+USCRo}Xh?^&Ro&;m;0Xr&2ic|gp#T5?
+
+literal 0
+HcmV?d00001
+
+diff --git a/zig/src/families/inkling2/dflash_hot.zig b/zig/src/families/inkling2/dflash_hot.zig
+new file mode 100644
+index 000000000..d9c286429
+--- /dev/null
++++ b/zig/src/families/inkling2/dflash_hot.zig
+@@ -0,0 +1,19 @@
++//! DFlash2's 64K hot vocabulary (knapcio's list, MIT): bit i of byte i / 8 of dflash_hot.bin, over 200,058 ids.
++const std = @import("std");
++
++pub const vocab = 200058;
++pub const count = 65536;
++const bits = @embedFile("dflash_hot.bin");
++
++pub fn has(id: usize) bool {
++    if (id >= vocab) return false;
++    return (bits[id / 8] >> @intCast(id % 8)) & 1 != 0;
++}
++
++test "dflash hot: 65,536 ids set, none past the vocabulary" {
++    try std.testing.expectEqual(@as(usize, (vocab + 63) / 64 * 8), bits.len);
++    var n: usize = 0;
++    for (bits) |b| n += @popCount(b);
++    try std.testing.expectEqual(@as(usize, count), n);
++    try std.testing.expect(has(0) and !has(vocab));
++}
+diff --git a/zig/src/families/inkling2/dflash_pick.zig b/zig/src/families/inkling2/dflash_pick.zig
+new file mode 100644
+index 000000000..2204cef93
+--- /dev/null
++++ b/zig/src/families/inkling2/dflash_pick.zig
+@@ -0,0 +1,114 @@
++//! DFlash2's candidate selector on each rank's host: a draft among its row's 16 best, by the previous draft's codebook.
++const std = @import("std");
++const lanes = @import("lanes");
++const df = @import("dflash.zig");
++
++const top = df.top;
++const R = df.rank;
++
++/// A sampled stream's keys (sample.cu's seed and 1 / T).
++pub const Race = struct { seed: u64, inv_t: f32 };
++
++/// A pass's results on the host: every rank's candidate table (int32 [world][rows][2 * top]) and the projections.
++pub const Book = struct { w: *const df.Weights, cand: []const i32, g: []const f32, rows: usize, world: usize };
++
++const Cand = struct { v: f32, id: u32 };
++
++fn bf(x: u16) f32 {
++    return @bitCast(@as(u32, x) << 16);
++}
++
++fn better(a: Cand, b: Cand) bool {
++    return a.v > b.v or (a.v == b.v and a.id < b.id);
++}
++
++/// Row r's 16 best over every rank's 16 (head rows mapped to token ids), best first, ties to the lower id.
++pub fn merge(b: Book, r: usize, out: *[top]Cand) void {
++    var n: usize = 0;
++    const cw = 2 * top;
++    for (0..b.world) |q| {
++        const t = b.cand[(q * b.rows + r) * cw ..][0..cw];
++        const lo = b.w.first[q];
++        const hi = if (q + 1 < b.world) b.w.first[q + 1] else b.w.cols.len;
++        for (0..top) |j| {
++            if (t[j] < 0 or lo + @as(usize, @intCast(t[j])) >= hi) continue;
++            const c: Cand = .{ .v = @bitCast(t[top + j]), .id = b.w.cols[lo + @as(usize, @intCast(t[j]))] };
++            if (!std.math.isFinite(c.v)) continue;
++            var at = @min(n, top);
++            while (at > 0 and better(c, out[at - 1])) : (at -= 1) if (at < top) {
++                out[at] = out[at - 1];
++            };
++            if (at < top) out[at] = c;
++            n = @min(n + 1, top);
++        }
++    }
++    for (n..top) |i| out[i] = .{ .v = -std.math.inf(f32), .id = 0 };
++}
++
++fn capped(x: f32) f32 {
++    return df.cap * std.math.tanh(x / df.cap);
++}
++
++/// Stream i's drafts (block rows i * 8 + 1.. at positions p + 1..), each step's chance under the selector.
++pub fn walk(b: Book, i: usize, anchor: u32, p: usize, race: ?Race, out: []u32, chances: *[df.depth]f64) void {
++    var prev: usize = anchor;
++    for (out, 0..) |*o, step| {
++        const r = i * df.block + 1 + step;
++        var c: [top]Cand = undefined;
++        merge(b, r, &c);
++        var sc: [top]f32 = undefined;
++        var pg: [R]f32 = undefined;
++        const g = b.g[r * R ..][0..R];
++        const known = prev * R < b.w.pred.len;
++        if (known) {
++            for (&pg, b.w.pred[prev * R ..][0..R], g) |*x, pr, gv| x.* = bf(pr) * gv;
++        }
++        for (&sc, c) |*x, cand| {
++            x.* = cand.v;
++            if (!known or !std.math.isFinite(cand.v) or cand.id * R >= b.w.succ.len) continue;
++            var dot: f32 = 0;
++            for (pg, b.w.succ[@as(usize, cand.id) * R ..][0..R]) |a, s| dot += a * bf(s);
++            x.* += dot;
++        }
++        var best: usize = 0;
++        if (race) |k| {
++            var bv = -std.math.inf(f32);
++            const pos: u32 = @intCast(p + 1 + step);
++            for (sc, c, 0..) |x, cand, j| {
++                const u = lanes.gpu_full.raceUniform(k.seed, pos, cand.id);
++                const v = capped(x) * k.inv_t - @log(-@log(u));
++                if (v > bv) {
++                    bv = v;
++                    best = j;
++                }
++            }
++        } else for (sc, 0..) |x, j| if (x > sc[best]) {
++            best = j;
++        };
++        const hi = capped(sc[best]);
++        var z: f64 = 0;
++        for (sc) |x| z += @exp(@as(f64, capped(x) - hi));
++        o.* = c[best].id;
++        chances[step] = if (z > 0) 1.0 / z else 0;
++        prev = c[best].id;
++    }
++}
++
++test "dflash pick: two ranks' candidates merged best first, ids through each rank's rows" {
++    var cols = [_]u32{ 10, 11, 12, 20, 21 };
++    const w: df.Weights = .{ .cols = &cols, .first = .{ 0, 3 } };
++    var cand: [2 * 1 * 2 * top]i32 = @splat(-1);
++    cand[0] = 2;
++    cand[top] = @bitCast(@as(f32, 1.0));
++    cand[1] = 0;
++    cand[top + 1] = @bitCast(@as(f32, 3.0));
++    cand[2 * top] = 1;
++    cand[3 * top] = @bitCast(@as(f32, 2.0));
++    const b: Book = .{ .w = &w, .cand = &cand, .g = &.{}, .rows = 1, .world = 2 };
++    var out: [top]Cand = undefined;
++    merge(b, 0, &out);
++    try std.testing.expectEqual(@as(u32, 10), out[0].id);
++    try std.testing.expectEqual(@as(u32, 21), out[1].id);
++    try std.testing.expectEqual(@as(u32, 12), out[2].id);
++    try std.testing.expect(out[3].v == -std.math.inf(f32));
++}
+diff --git a/zig/src/families/inkling2/dflash_run.zig b/zig/src/families/inkling2/dflash_run.zig
+new file mode 100644
+index 000000000..c09542d07
+--- /dev/null
++++ b/zig/src/families/inkling2/dflash_run.zig
+@@ -0,0 +1,398 @@
++//! The DFlash2 drafter at TP: each rank runs its layers whole and its head rows' 16 best, gathered; each picks.
++const std = @import("std");
++const cuda = @import("cuda");
++const fw = @import("forward.zig");
++const ops = @import("ops.zig");
++const df = @import("dflash.zig");
++const dk = @import("dspark_ops.zig");
++const pick = @import("dflash_pick.zig");
++const weights = @import("weights.zig");
++
++const Buf = cuda.DeviceBuffer;
++const H = df.hidden;
++const T = df.block;
++
++/// The most streams one pass takes (engine.max_shared), its rows, and the context rows one ingest takes.
++pub const max_streams = 16;
++const max_rows = max_streams * T;
++pub const max_ctx = 2048;
++/// Key chunks of the block attention (glm_dflash.cu's CH).
++const chunks = 16;
++/// Columns a top-16 part takes (glm_dflash.cu's CHUNK_COLS).
++const chunk_cols = 4096;
++
++/// A slot's drafter state: its ring, the kept rows' taps of its last verify, and the positions [from, to) it holds.
++pub const Slot = struct {
++    ring: u64,
++    stash: u64,
++    from: usize = 0,
++    to: usize = 0,
++    chances: [df.depth]f64 = @splat(0), // the last pass's drafts' chances under the selector
++    held: u32 = 0, // drafts that pass offered
++};
++
++/// Bytes a slot takes.
++pub fn slotBytes() usize {
++    return df.ring_bytes + T * df.row_bytes;
++}
++
++/// What the block pass reads of the target: its glue kernels (the embedding) and its weights.
++pub const Target = struct { ops: *const ops.Kernels, w: *const weights.Weights };
++
++/// One stream's request: kept rows `n` (absorbed at positions p - n..), its block at anchor position `p`, its drafts.
++pub const Req = struct { slot: *Slot, n: usize, p: usize, anchor: u32, race: ?pick.Race, out: []u32 };
++
++const Kernels = struct {
++    glm: cuda.Module,
++    own: cuda.Module,
++    block_qkv: cuda.Function,
++    ctx_kv: cuda.Function,
++    swiglu: cuda.Function,
++    attn_part: cuda.Function,
++    attn_merge: cuda.Function,
++    top16_part: cuda.Function,
++    top16_merge: cuda.Function,
++    conv: cuda.Function,
++
++    fn load(d: *const cuda.Driver) !Kernels {
++        if (!cuda.kernels.available) return error.BuiltWithoutKernels;
++        var glm = try cuda.Module.load(d, cuda.kernels.glm_dflash);
++        errdefer glm.unload();
++        var own = try cuda.Module.load(d, cuda.kernels.inkling2_dflash);
++        errdefer own.unload();
++        var k: Kernels = undefined;
++        k.glm = glm;
++        k.own = own;
++        inline for (.{ "block_qkv", "ctx_kv", "swiglu", "attn_part", "attn_merge", "top16_part", "top16_merge" }) |n| {
++            @field(k, n) = try glm.function("df_" ++ n);
++        }
++        k.conv = try own.function("tf_ink2_dfl_conv");
++        return k;
++    }
++
++    fn unload(k: *Kernels) void {
++        k.own.unload();
++        k.glm.unload();
++    }
++};
++
++fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.Args) !void {
++    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
++}
++
++/// tf_ink2_dfl_conv over `rows` block rows (whole blocks) of H channels: dyn's side `which`, stored or added to out.
++pub fn convRows(f: cuda.Function, s: cuda.Stream, z: u64, dyn: u64, which: i32, base: u64, out: u64, add: bool, rows: usize) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ z, dyn }) |v| a.add(v);
++    a.add(which);
++    for ([_]u64{ base, out }) |v| a.add(v);
++    a.add(@as(i32, @intFromBool(add)));
++    a.add(@as(i32, H));
++    try go(f, s, .{ .x = @intCast(rows) }, 256, &a);
++}
++
++pub const Drafter = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    w: df.Weights,
++    k: Kernels,
++    dk: dk.Kernels, // the RMS norms (tf_ink2_dsp_addnorm without partials)
++    lane: cuda.qmmf.Lane,
++    rank: usize,
++    world: usize,
++    bufs: std.ArrayList(Buf) = .empty,
++    passes: u64 = 0,
++    // scratch, the drafter's own (a wider call never regrows a buffer the target's graphs replay)
++    part: u64 = 0,
++    x: u64 = 0,
++    y: u64 = 0,
++    y2: u64 = 0,
++    a: u64 = 0,
++    dyn: u64 = 0,
++    qkv: u64 = 0,
++    q: u64 = 0,
++    kb: u64 = 0,
++    vb: u64 = 0,
++    att: u64 = 0,
++    gu: u64 = 0,
++    act: u64 = 0,
++    logits: u64 = 0, // bf16 [max_rows][head rows]
++    pv: u64 = 0,
++    pi: u64 = 0,
++    gtk: u64 = 0, // every rank's int32 [max_rows][2 * top]: 16 head rows, then their values' bits (128 bytes a row)
++    g: u64 = 0, // fp32 [max_rows][rank]: the selector's projections
++    pm: u64 = 0,
++    pl: u64 = 0,
++    pacc: u64 = 0,
++    ids: u64 = 0,
++    bpos: u64 = 0,
++    rings: u64 = 0,
++    starts: u64 = 0,
++    froms: u64 = 0,
++    cin: u64 = 0, // bf16 [max_ctx][taps][H]: an ingest's rows side by side
++    c1: u64 = 0,
++    ctx: u64 = 0,
++    ckv: u64 = 0,
++    cpos: u64 = 0, // i64 [max_ctx]
++    crings: u64 = 0, // u64 [max_ctx]
++    host_cand: []i32 = &.{},
++    host_g: []f32 = &.{},
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: df.Weights, rank: usize, world: usize) !*Drafter {
++        const x = try gpa.create(Drafter);
++        errdefer gpa.destroy(x);
++        x.* = .{ .gpa = gpa, .d = d, .w = w, .k = try Kernels.load(d), .dk = undefined, .lane = undefined, .rank = rank, .world = world };
++        errdefer x.k.unload();
++        x.dk = try dk.Kernels.load(d);
++        errdefer x.dk.unload();
++        x.lane = try cuda.qmmf.Lane.load(d, 12);
++        errdefer x.lane.unload();
++        errdefer for (x.bufs.items) |*b| b.free();
++        const M = max_rows;
++        const N = max_ctx;
++        const nh: usize = w.head.n;
++        const nc = (nh + chunk_cols - 1) / chunk_cols;
++        if (nc > 64) return error.UnsupportedDFlash2Config;
++        var part: usize = 0;
++        for (w.layers) |l| {
++            for ([_]cuda.qmmf.Weight{ l.qkv, l.o, l.gu, l.down, l.a_proj, l.m_proj }) |wt| for (1..max_streams + 1) |s| {
++                part = @max(part, x.lane.partBytes(s * T, wt));
++            };
++            for (1..N + 1) |m| part = @max(part, x.lane.partBytes(m, l.kv));
++        }
++        for (1..N + 1) |m| part = @max(part, x.lane.partBytes(m, w.fc));
++        for (1..max_streams + 1) |s| part = @max(part, @max(x.lane.partBytes(s * T, w.head), x.lane.partBytes(s * T, w.hproj)));
++        const names = .{ "part", "x", "y", "y2", "a", "dyn", "qkv", "q", "kb", "vb", "att", "gu", "act", "logits", "pv", "pi", "gtk", "g", "pm", "pl", "pacc", "ids", "bpos", "rings", "starts", "froms", "cin", "c1", "ctx", "ckv", "cpos", "crings" };
++        const sizes = [_]usize{ part, M * H * 2, M * H * 2, M * H * 2, M * H * 2, M * df.dyn_width * 2, M * df.qkv_width * 2, M * df.q_width * 2, M * df.kv_width * 2, M * df.kv_width * 2, M * df.q_width * 2, M * 2 * df.inter * 2, M * df.inter * 2, M * nh * 2, M * nc * df.top * 4, M * nc * df.top * 4, world * M * 2 * df.top * 4, M * df.rank * 4, M * df.q_heads * chunks * 4, M * df.q_heads * chunks * 4, M * df.q_heads * chunks * df.head_dim * 4, M * 4, M * 4, max_streams * 8, max_streams * 8, max_streams * 8, N * df.row_bytes, N * H * 2, N * H * 2, N * 2 * df.kv_width * 2, N * 8, N * 8 };
++        inline for (names, 0..) |n, i| {
++            var b = try Buf.alloc(d, @max(sizes[i], 256));
++            errdefer b.free();
++            try x.bufs.append(gpa, b);
++            @field(x, n) = b.ptr;
++        }
++        x.host_cand = try gpa.alloc(i32, world * M * 2 * df.top);
++        x.host_g = try gpa.alloc(f32, M * df.rank);
++        return x;
++    }
++
++    pub fn deinit(x: *Drafter) void {
++        for (x.bufs.items) |*b| b.free();
++        x.bufs.deinit(x.gpa);
++        x.gpa.free(x.host_cand);
++        x.gpa.free(x.host_g);
++        x.lane.unload();
++        x.dk.unload();
++        x.k.unload();
++        x.w.deinit(x.gpa);
++        x.gpa.destroy(x);
++    }
++
++    /// Device bytes besides the slots': weights and scratch.
++    pub fn fixedBytes(x: *const Drafter) u64 {
++        var n: u64 = x.w.bytes;
++        for (x.bufs.items) |b| n += b.len;
++        return n;
++    }
++
++    pub fn initSlot(x: *Drafter) !Slot {
++        var b = try Buf.alloc(x.d, slotBytes());
++        errdefer b.free();
++        try b.fill8(0, null);
++        try x.bufs.append(x.gpa, b);
++        return .{ .ring = b.ptr, .stash = b.ptr + df.ring_bytes };
++    }
++
++    fn mm(x: *Drafter, s: cuda.Stream, wt: cuda.qmmf.Weight, in: u64, rows: usize, out: u64, o: cuda.qmmf.Out) !void {
++        try x.lane.matmulOut(s, in, wt.k, rows, wt, out, o, x.part);
++    }
++
++    fn norm(x: *Drafter, s: cuda.Stream, in: u64, w: u64, out: u64, rows: usize) !void {
++        try dk.addNorm(&x.dk, s, in, 0, 0, 0, w, out, rows, H, df.eps);
++    }
++
++    fn copy(x: *const Drafter, s: cuda.Stream, dst: u64, src: u64, bytes: usize) !void {
++        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, s.handle), "cuMemcpyDtoDAsync");
++    }
++
++    /// A prompt pass's rows [at, at + n) of a `len`-token prompt (taps at `taps`): those within the last window go in.
++    pub fn prompt(x: *Drafter, s: cuda.Stream, slot: *Slot, taps: u64, at: usize, n: usize, len: usize) !void {
++        if (at == 0 or slot.to != at) slot.from = at; // a fresh pass, or one resumed from a kept state
++        slot.to = at + n;
++        const keep = len -| df.window;
++        if (at + n <= keep) return;
++        const lo = keep -| at;
++        try x.ingest(s, &.{.{ .ring = slot.ring, .taps = taps + lo * df.row_bytes, .n = n - lo, .p0 = at + lo }});
++    }
++
++    const Run = struct { ring: u64, taps: u64, n: usize, p0: usize };
++
++    /// The runs' rows through fc, the hidden norm and each layer's k, v into their rings, one pass.
++    fn ingest(x: *Drafter, s: cuda.Stream, runs: []const Run) !void {
++        var pos: [max_ctx]i64 = undefined;
++        var rings: [max_ctx]u64 = undefined;
++        var N: usize = 0;
++        for (runs) |r| {
++            if (N + r.n > max_ctx) return error.Inkling2DraftShape;
++            try x.copy(s, x.cin + N * df.row_bytes, r.taps, r.n * df.row_bytes);
++            for (0..r.n) |j| {
++                pos[N + j] = @intCast(r.p0 + j);
++                rings[N + j] = r.ring;
++            }
++            N += r.n;
++        }
++        if (N == 0) return;
++        try cuda.copy_source.enqueue(x.d, x.cpos, std.mem.sliceAsBytes(pos[0..N]), s);
++        try cuda.copy_source.enqueue(x.d, x.crings, std.mem.sliceAsBytes(rings[0..N]), s);
++        try x.mm(s, x.w.fc, x.cin, N, x.c1, .bf16);
++        try x.norm(s, x.c1, x.w.hnorm, x.ctx, N);
++        for (x.w.layers, 0..) |l, li| {
++            try x.mm(s, l.kv, x.ctx, N, x.ckv, .bf16);
++            var a: cuda.Args = .{};
++            for ([_]u64{ x.ckv, l.k_norm, x.cpos, x.crings }) |v| a.add(v);
++            a.add(@as(i32, @intCast(li)));
++            a.add(df.eps);
++            a.add(df.theta);
++            try go(x.k.ctx_kv, s, .{ .x = @intCast(N), .y = df.kv_heads }, 64, &a);
++        }
++    }
++
++    /// Kept rows into each ring (one ingest), then one block pass for every request wanting drafts, then the picks.
++    pub fn draft(x: *Drafter, s: cuda.Stream, ex: fw.Exchange, t: Target, reqs: []const Req) !void {
++        if (reqs.len > max_streams) return error.Inkling2DraftShape;
++        var runs: [max_streams]Run = undefined;
++        var nr: usize = 0;
++        for (reqs) |r| {
++            if (r.n > 0) {
++                const p0 = r.p - r.n;
++                if (r.slot.to != p0) r.slot.from = p0; // a gap: its context starts again here
++                runs[nr] = .{ .ring = r.slot.ring, .taps = r.slot.stash, .n = r.n, .p0 = p0 };
++                nr += 1;
++            } else if (r.slot.to != r.p) r.slot.from = r.p;
++            r.slot.to = r.p;
++        }
++        try x.ingest(s, runs[0..nr]);
++        var bs: [max_streams]Req = undefined;
++        var S: usize = 0;
++        for (reqs) |r| if (r.out.len > 0) {
++            if (r.out.len > df.depth) return error.Inkling2DraftShape;
++            bs[S] = r;
++            S += 1;
++        };
++        if (S == 0) return;
++        try x.pass(s, ex, t, bs[0..S]);
++        x.passes += 1;
++        try s.synchronize();
++        switch (ex) {
++            .local => {},
++            .nccl => |e| if (e.group) |g| try g.check(),
++        }
++        const M = S * T;
++        const cw = 2 * df.top;
++        for (0..x.world) |q| try cuda.memory.download(x.d, x.gtk + q * max_rows * cw * 4, std.mem.sliceAsBytes(x.host_cand[q * M * cw ..][0 .. M * cw]));
++        try cuda.memory.download(x.d, x.g, std.mem.sliceAsBytes(x.host_g[0 .. M * df.rank]));
++        const book: pick.Book = .{ .w = &x.w, .cand = x.host_cand, .g = x.host_g, .rows = M, .world = x.world };
++        for (bs[0..S], 0..) |r, i| {
++            pick.walk(book, i, r.anchor, r.p, r.race, r.out, &r.slot.chances);
++            r.slot.held = @intCast(r.out.len);
++        }
++    }
++
++    fn conv(x: *Drafter, s: cuda.Stream, z: u64, which: i32, base: u64, out: u64, add: bool, M: usize) !void {
++        try convRows(x.k.conv, s, z, x.dyn, which, base, out, add, M);
++    }
++
++    /// The block pass: embed, five layers, the norm, each row's 16 best of this rank's head rows gathered (128 bytes).
++    fn pass(x: *Drafter, s: cuda.Stream, ex: fw.Exchange, t: Target, bs: []const Req) !void {
++        const S = bs.len;
++        const M = S * T;
++        var ids: [max_rows]i32 = undefined;
++        var bpos: [max_rows]i32 = undefined;
++        var rings: [max_streams]u64 = undefined;
++        var starts: [max_streams]i64 = undefined;
++        var froms: [max_streams]i64 = undefined;
++        for (bs, 0..) |r, i| {
++            if (r.p + T > std.math.maxInt(i32)) return error.Inkling2DraftShape;
++            for (0..T) |j| {
++                ids[i * T + j] = @intCast(if (j == 0) r.anchor else df.mask_token);
++                bpos[i * T + j] = @intCast(r.p + j);
++            }
++            rings[i] = r.slot.ring;
++            starts[i] = @intCast(r.p);
++            froms[i] = @intCast(r.slot.from);
++        }
++        try cuda.copy_source.enqueue(x.d, x.ids, std.mem.sliceAsBytes(ids[0..M]), s);
++        try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0..M]), s);
++        try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..S]), s);
++        try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..S]), s);
++        try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), s);
++        try ops.embed(t.ops, s, x.ids, M, t.w.embed, t.w.embed_norm, x.x, H, t.w.config.eps);
++        for (x.w.layers, 0..) |l, li| {
++            // attention, wrapped in the attention conv
++            try x.norm(s, x.x, l.in_norm, x.y, M);
++            try x.mm(s, l.a_proj, x.y, M, x.dyn, .bf16);
++            try x.conv(s, x.y, 0, l.a_base, x.y2, false, M);
++            try x.mm(s, l.qkv, x.y2, M, x.qkv, .bf16);
++            var a: cuda.Args = .{};
++            a.add(x.qkv);
++            a.add(@as(i32, df.qkv_width));
++            for ([_]u64{ l.q_norm, l.k_norm, x.bpos }) |v| a.add(v);
++            a.add(df.eps);
++            a.add(df.theta);
++            for ([_]u64{ x.q, x.kb, x.vb }) |v| a.add(v);
++            try go(x.k.block_qkv, s, .{ .x = @intCast(M), .y = df.q_heads + df.kv_heads }, 64, &a);
++            var b: cuda.Args = .{};
++            for ([_]u64{ x.q, x.kb, x.vb, x.rings, x.starts, x.froms }) |v| b.add(v);
++            b.add(@as(i32, @intCast(li)));
++            b.add(@as(f32, 1.0 / @sqrt(@as(f32, df.head_dim))));
++            for ([_]u64{ x.pm, x.pl, x.pacc }) |v| b.add(v);
++            try go(x.k.attn_part, s, .{ .x = @intCast(S), .y = df.kv_heads, .z = chunks }, 256, &b);
++            var m: cuda.Args = .{};
++            for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| m.add(v);
++            try go(x.k.attn_merge, s, .{ .x = @intCast(M), .y = df.q_heads }, df.head_dim, &m);
++            try x.mm(s, l.o, x.att, M, x.a, .bf16);
++            try x.conv(s, x.a, 1, l.a_base + 2 * H * 2, x.x, true, M);
++            // the MLP, wrapped in the MLP conv
++            try x.norm(s, x.x, l.post_norm, x.y, M);
++            try x.mm(s, l.m_proj, x.y, M, x.dyn, .bf16);
++            try x.conv(s, x.y, 0, l.m_base, x.y2, false, M);
++            try x.mm(s, l.gu, x.y2, M, x.gu, .bf16);
++            var g: cuda.Args = .{};
++            g.add(x.gu);
++            g.add(x.act);
++            g.add(@as(i32, df.inter));
++            try go(x.k.swiglu, s, .{ .x = @intCast(M), .y = (df.inter + 1023) / 1024 }, 256, &g);
++            try x.mm(s, l.down, x.act, M, x.a, .bf16);
++            try x.conv(s, x.a, 1, l.m_base + 2 * H * 2, x.x, true, M);
++        }
++        try x.norm(s, x.x, x.w.norm, x.y, M);
++        const nh: usize = x.w.head.n;
++        const nc = (nh + chunk_cols - 1) / chunk_cols;
++        const cw = 2 * df.top;
++        try x.mm(s, x.w.head, x.y, M, x.logits, .bf16);
++        var a: cuda.Args = .{};
++        a.add(x.logits);
++        a.add(@as(i32, @intCast(nh)));
++        a.add(@as(i32, 0)); // head row indices: the picks map them to token ids (Weights.cols)
++        a.add(x.pv);
++        a.add(x.pi);
++        try go(x.k.top16_part, s, .{ .x = @intCast(M), .y = @intCast(nc) }, 256, &a);
++        const mine = x.gtk + x.rank * max_rows * cw * 4;
++        var b: cuda.Args = .{};
++        b.add(x.pv);
++        b.add(x.pi);
++        b.add(@as(i32, @intCast(nc)));
++        b.add(mine);
++        try go(x.k.top16_merge, s, .{ .x = @intCast(M) }, 256, &b);
++        const bytes = max_rows * cw * 4; // the whole table: one gather size, so one RoCE plan
++        switch (ex) {
++            .local => {},
++            .nccl => |e| if (e.group) |grp| try grp.allGather(s, mine, x.gtk, bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, x.gtk, bytes, .u8, e.comm, s.handle), "ncclAllGather"),
++        }
++        try x.mm(s, x.w.hproj, x.y, M, x.g, .f32);
++    }
++};
++
++test "dflash run: a slot's ring and stash; the gathered table is a multiple of 16 bytes a rank" {
++    try std.testing.expectEqual(df.ring_bytes + 8 * 4 * 2304 * 2, slotBytes());
++    try std.testing.expectEqual(@as(usize, 0), (max_rows * 2 * df.top * 4) % 16);
++}
+diff --git a/zig/src/families/inkling2/drafts.zig b/zig/src/families/inkling2/drafts.zig
+new file mode 100644
+index 000000000..3e5dc3569
+--- /dev/null
++++ b/zig/src/families/inkling2/drafts.zig
+@@ -0,0 +1,154 @@
++//! The engine's drafter: the pack's DSpark head (mtp.safetensors) or the DFlash2 draft model (TF_INKLING2_DFLASH2).
++const std = @import("std");
++const cuda = @import("cuda");
++const engine = @import("engine.zig");
++const ds = @import("dspark.zig");
++const drun = @import("dspark_run.zig");
++const dmany = @import("dspark_many.zig");
++const df = @import("dflash.zig");
++const dfr = @import("dflash_run.zig");
++const sampler = @import("sampler.zig");
++
++const Engine = engine.Engine;
++const env = @import("sys").environment;
++
++/// Whether a drafter is loaded.
++pub fn on(e: *const Engine) bool {
++    return e.drafter != null or e.dflash != null;
++}
++
++/// DFlash2 when TF_INKLING2_DFLASH2 names its folder (Mini only), else the pack's DSpark head if it ships one.
++pub fn load(e: *Engine, dir: []const u8, capacity: usize) !void {
++    comptime env.registered("TF_INKLING2_DRAFT_WEIGHTS");
++    const fp4 = try env.read(u64, "TF_INKLING2_DRAFT_WEIGHTS", 0) == 1;
++    const flash = if (e.c.loop != null) try df.folder() else null;
++    if (e.c.loop == null and try df.folder() != null) std.log.info("inkling2: DFlash2 drafts for Mini only, DSpark here", .{});
++    if (flash) |fd| {
++        var w = try df.load(e.gpa, e.io, e.d, &e.m.dense, e.stream, fd, &e.w, fp4);
++        e.dflash = dfr.Drafter.init(e.gpa, e.d, w, e.w.share.rank, e.w.share.world) catch |err| {
++            w.deinit(e.gpa);
++            return err;
++        };
++        e.tap_at = .{ .n = df.taps.len };
++        for (e.tap_at.at[0 .. df.taps.len - 1], df.taps[0 .. df.taps.len - 1]) |*o, t| o.* = @min(t, e.c.visits());
++        std.log.info("inkling2 DFlash2: {d} drafts a block from {s}, {s} layers, {d} head rows a rank, {d:.2} GiB", .{ df.depth, fd, if (fp4) "nvfp4" else "bf16", e.dflash.?.w.head.n, @as(f64, @floatFromInt(e.dflash.?.fixedBytes())) / (1 << 30) });
++    } else if (ds.present(e.io, e.gpa, dir)) {
++        var dw = try ds.load(e.gpa, e.io, e.d, dir, &e.w);
++        e.tap_at = .{ .at = dw.c.tapLayers(e.c.visits()), .n = dw.c.taps_n };
++        e.drafter = drun.Drafter.init(e.gpa, e.d, &e.m, e.stream, dw, &e.w, capacity, engine.prompt_rows) catch |err| {
++            dw.deinit(e.gpa);
++            return err;
++        };
++        comptime env.registered("TF_INKLING2_DRAFT_BATCH");
++        const batch = try env.read(u64, "TF_INKLING2_DRAFT_BATCH", 1) == 1;
++        if (e.c.loop != null and batch) try e.drafter.?.initMany(e.stream); // Mini: one batched pass for every stream
++    } else return;
++    errdefer free(e);
++    for (&e.tap_bufs, [_]*@import("forward.zig").Buffers{ &e.bp, &e.bd }, [_]usize{ engine.prompt_rows, engine.shared_rows }) |*tb, b, rows| {
++        tb.* = try cuda.DeviceBuffer.alloc(e.d, rows * e.tap_at.n * @as(usize, e.c.hidden) * 2);
++        b.taps = tb.*.?.ptr;
++    }
++}
++
++pub fn free(e: *Engine) void {
++    for (e.dslots) |*s| s.buf.free();
++    e.gpa.free(e.dslots);
++    e.dslots = &.{};
++    e.gpa.free(e.fslots);
++    e.fslots = &.{};
++    for (&e.tap_bufs) |*tb| if (tb.*) |*b| {
++        b.free();
++        tb.* = null;
++    };
++    if (e.drafter) |dr| dr.deinit();
++    e.drafter = null;
++    if (e.dflash) |x| x.deinit();
++    e.dflash = null;
++}
++
++/// Bytes one more stream's drafter state takes on this rank.
++pub fn slotBytes(e: *const Engine) u64 {
++    if (e.dflash != null) return dfr.slotBytes();
++    return if (e.drafter) |dr| drun.slotBytes(&dr.w.c, e.shape_d.kv, e.capacity, e.c.hidden) else 0;
++}
++
++/// Every slot's drafter state for `slots` streams.
++pub fn reserve(e: *Engine, slots: usize) !void {
++    if (e.dflash) |x| {
++        e.fslots = try e.gpa.alloc(dfr.Slot, slots);
++        for (e.fslots) |*s| s.* = x.initSlot() catch |err| {
++            e.gpa.free(e.fslots);
++            e.fslots = &.{};
++            return err;
++        };
++    }
++    const dr = e.drafter orelse return;
++    e.dslots = try e.gpa.alloc(drun.Slot, slots);
++    for (e.dslots, 0..) |*s, i| s.* = drun.initSlot(e.d, &dr.w.c, e.shape_d.kv, e.capacity, e.c.hidden) catch |err| {
++        for (e.dslots[0..i]) |*x| x.buf.free();
++        e.gpa.free(e.dslots);
++        e.dslots = &.{};
++        return err;
++    };
++}
++
++/// A prompt call's `n` rows at `at` (taps in bp) of a `len`-token prompt on the bound slot.
++pub fn prompt(e: *Engine, n: usize, at: usize, len: usize) !void {
++    if (e.dflash) |x| return x.prompt(e.stream, &e.fslots[e.slot], e.bp.taps, at, n, len);
++    if (e.drafter) |dr| try dr.absorb(e.stream, &e.dslots[e.slot], e.bp.taps, n, at);
++}
++
++/// Where a verify's tap rows go for the slot's next draft (null: no drafter).
++pub fn stash(e: *const Engine, slot: usize) ?u64 {
++    if (e.dflash != null) return e.fslots[slot].stash;
++    return if (e.drafter != null) e.dslots[slot].stash else null;
++}
++
++/// A kept state restored on the bound slot: it holds no drafter rows, so the drafter's context starts again there.
++pub fn restart(e: *Engine) void {
++    const at = e.pos();
++    if (e.fslots.len > 0) e.fslots[e.slot] = .{ .ring = e.fslots[e.slot].ring, .stash = e.fslots[e.slot].stash, .from = at, .to = at };
++    if (e.dslots.len > 0) {
++        e.dslots[e.slot].from = at;
++        e.dslots[e.slot].to = at;
++    }
++}
++
++/// Each request's kept rows absorbed (positions just below its committed length), then its block's drafts.
++pub fn block(e: *Engine, reqs: []const engine.Req) !void {
++    if (e.dflash) |x| {
++        if (reqs.len > dfr.max_streams) return error.Inkling2DraftShape;
++        var rs: [dfr.max_streams]dfr.Req = undefined;
++        for (reqs, 0..) |r, i| {
++            try e.bind(r.slot);
++            const race: ?@import("dflash_pick.zig").Race = if (e.seqs[r.slot].sampling) |sm| .{ .seed = sampler.rule(sm).seed, .inv_t = sampler.rule(sm).inv_t } else null;
++            rs[i] = .{ .slot = &e.fslots[r.slot], .n = r.n, .p = e.pos(), .anchor = r.anchor, .race = race, .out = r.out };
++        }
++        return x.draft(e.stream, e.exchange, .{ .ops = &e.m.ops, .w = &e.w }, rs[0..reqs.len]);
++    }
++    const dr = e.drafter orelse return error.NoDraftHead;
++    if (reqs.len > drun.max_streams) return error.Inkling2DraftShape;
++    var bs: [drun.max_streams]drun.Block = undefined;
++    var abs: [drun.max_streams]dmany.Absorb = undefined;
++    var nb: usize = 0;
++    var na: usize = 0;
++    for (reqs) |r| {
++        try e.bind(r.slot);
++        const s = &e.dslots[r.slot];
++        const at = e.pos();
++        if (r.n > 0 and dr.many != null) {
++            abs[na] = .{ .slot = s, .rows = r.n, .p0 = at - r.n };
++            na += 1;
++        } else if (r.n > 0) try dr.absorb(e.stream, s, s.stash, r.n, at - r.n);
++        // a sampled stream's drafts race with its own keys: drafts its verify will draw, the output unchanged
++        const race: ?drun.Race = if (e.seqs[r.slot].sampling) |sm| .{ .seed = sampler.rule(sm).seed, .inv_t = sampler.rule(sm).inv_t } else null;
++        if (r.out.len == 0) continue;
++        bs[nb] = .{ .slot = s, .anchor = r.anchor, .p = at, .race = race, .out = r.out };
++        nb += 1;
++    }
++    // Mini: several streams in one batched pass, one alone on the per-stream kernels (same drafts); Small: released
++    const lone = na <= 1 and nb <= 1 and (na == 0 or nb == 0 or abs[0].slot == bs[0].slot);
++    if (dr.many != null and !lone) return dmany.pass(dr, &e.m, e.stream, e.exchange, &e.w, abs[0..na], bs[0..nb]);
++    for (abs[0..na]) |a| try dr.absorb(e.stream, a.slot, a.slot.stash, a.rows, a.p0);
++    if (nb > 0) try dr.draftMany(&e.m, e.stream, e.exchange, &e.w, bs[0..nb]); // every block in one pass
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 2931eabaa..9ba597d85 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -8,9 +8,9 @@ const fw = @import("forward.zig");
+ const ops = @import("ops.zig");
+ const sampler = @import("sampler.zig");
+ const kept = @import("kept.zig");
+-const ds = @import("dspark.zig");
+ const drun = @import("dspark_run.zig");
+-const dmany = @import("dspark_many.zig");
++const dfr = @import("dflash_run.zig");
++const drafts = @import("drafts.zig");
+ const vision = @import("vision.zig");
+ const image = @import("image.zig");
+ const pictures = @import("pictures.zig");
+@@ -78,6 +78,8 @@ pub const Engine = struct {
+     checkpoint_digest: [32]u8 = @splat(0),
+     drafter: ?*drun.Drafter = null, // mtp.safetensors beside the pack: each stream's next block
+     dslots: []drun.Slot = &.{},
++    dflash: ?*dfr.Drafter = null, // TF_INKLING2_DFLASH2's draft model instead (drafts.zig)
++    fslots: []dfr.Slot = &.{},
+     tap_at: fw.Taps = .{}, // the drafter's (Small's eight taps when there is none)
+     tap_bufs: [2]?cuda.DeviceBuffer = .{ null, null },
+     vision: ?pictures.Limits = null, // images on (--vision): every rank's rows a slot, rank 0's tower
+@@ -124,10 +126,8 @@ pub const Engine = struct {
+         if (e.m.prompt) |*p| if (e.c.loop != null) p.decodeRounding(e.m.e2.rotate, e.m.e2.tail); // Mini's E2 GEMM
+         for (e.w.layers) |l| for ([_]cuda.exl3.Weight{ l.attn.k, l.attn.v, l.attn.r }) |x| try e.m.side.dense.reserve(stream, x);
+         for (e.w.layers) |l| try e.m.group.reserve(stream, &.{ l.attn.q, l.attn.gate, l.attn.r, l.attn.k, l.attn.v });
+-        if (o.drafts and ds.present(io, gpa, dir)) {
+-            try e.loadDrafter(dir, o.capacity);
+-        }
+-        errdefer e.freeDrafter();
++        if (o.drafts) try drafts.load(e, dir, o.capacity);
++        errdefer drafts.free(e);
+         e.vision = o.vision;
+         if (o.vision != null and rank == 0) e.tower = try vision.Tower.load(gpa, io, d, dir, pictures.picture_tokens);
+         errdefer if (e.tower) |t| t.deinit();
+@@ -150,7 +150,7 @@ pub const Engine = struct {
+         e.stream.synchronize() catch {};
+         e.graphs.deinit();
+         e.states.deinit();
+-        e.freeDrafter();
++        drafts.free(e);
+         if (e.tower) |t| t.deinit();
+         pictures.freeRows(e.gpa, e.rows);
+         if (e.st) |*s| s.deinit();
+@@ -175,41 +175,11 @@ pub const Engine = struct {
+ 
+     /// Bytes one more stream takes on this rank: its slot's rings and conv states, their backup, its drafter caches.
+     pub fn seqBytes(e: *const Engine) u64 {
+-        const draft: u64 = if (e.drafter) |dr| drun.slotBytes(&dr.w.c, e.shape_d.kv, e.capacity, e.c.hidden) else 0;
++        const draft = drafts.slotBytes(e);
+         const rows: u64 = if (e.vision) |l| pictures.slotBytes(l, e.c.hidden) else 0;
+         return fw.slotBytes(&e.c, e.shape_d) + e.convBytes() + draft + rows;
+     }
+ 
+-    /// The drafter's weights, scratch and the forwards' tap rows (rows x taps x hidden, bf16).
+-    fn loadDrafter(e: *Engine, dir: []const u8, capacity: usize) !void {
+-        var dw = try ds.load(e.gpa, e.io, e.d, dir, &e.w);
+-        e.tap_at = .{ .at = dw.c.tapLayers(e.c.visits()), .n = dw.c.taps_n };
+-        e.drafter = drun.Drafter.init(e.gpa, e.d, &e.m, e.stream, dw, &e.w, capacity, prompt_rows) catch |err| {
+-            dw.deinit(e.gpa);
+-            return err;
+-        };
+-        errdefer e.freeDrafter();
+-        comptime @import("sys").environment.registered("TF_INKLING2_DRAFT_BATCH");
+-        const batch = try @import("sys").environment.read(u64, "TF_INKLING2_DRAFT_BATCH", 1) == 1;
+-        if (e.c.loop != null and batch) try e.drafter.?.initMany(e.stream); // Mini: one batched pass for every stream
+-        for (&e.tap_bufs, [_]*fw.Buffers{ &e.bp, &e.bd }, [_]usize{ prompt_rows, shared_rows }) |*tb, b, rows| {
+-            tb.* = try cuda.DeviceBuffer.alloc(e.d, rows * e.tap_at.n * @as(usize, e.c.hidden) * 2);
+-            b.taps = tb.*.?.ptr;
+-        }
+-    }
+-
+-    fn freeDrafter(e: *Engine) void {
+-        for (e.dslots) |*s| s.buf.free();
+-        e.gpa.free(e.dslots);
+-        e.dslots = &.{};
+-        for (&e.tap_bufs) |*tb| if (tb.*) |*b| {
+-            b.free();
+-            tb.* = null;
+-        };
+-        if (e.drafter) |dr| dr.deinit();
+-        e.drafter = null;
+-    }
+-
+     /// The largest all-gather a rank sends (a prompt call's fp32 partial): RoCE writes take every gather up to it.
+     pub fn roceBytes(e: *const Engine) usize {
+         return prompt_rows * @as(usize, e.c.hidden) * 4;
+@@ -243,15 +213,7 @@ pub const Engine = struct {
+         if (e.vision) |l| e.rows = try pictures.makeRows(e.gpa, e.d, l, slots, e.c.hidden);
+         e.seqs = try e.gpa.alloc(Seq, slots);
+         @memset(e.seqs, .{});
+-        if (e.drafter) |dr| {
+-            e.dslots = try e.gpa.alloc(drun.Slot, slots);
+-            for (e.dslots, 0..) |*s, i| s.* = drun.initSlot(e.d, &dr.w.c, e.shape_d.kv, e.capacity, e.c.hidden) catch |err| {
+-                for (e.dslots[0..i]) |*x| x.buf.free();
+-                e.gpa.free(e.dslots);
+-                e.dslots = &.{};
+-                return err;
+-            };
+-        }
++        try drafts.reserve(e, slots);
+     }
+ 
+     pub fn slotCount(e: *const Engine) usize {
+@@ -318,7 +280,7 @@ pub const Engine = struct {
+             var g = f;
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             try g.run(st, &item);
+-            if (e.drafter) |dr| try dr.absorb(e.stream, &e.dslots[e.slot], e.bp.taps, n, at);
++            try drafts.prompt(e, n, at, ids.len);
+         }
+         if (end < ids.len) return null;
+         var t: [1]u32 = undefined;
+@@ -373,9 +335,9 @@ pub const Engine = struct {
+         var row: usize = 0;
+         for (parts) |p| {
+             e.slot = p.slot;
+-            if (e.drafter != null) {
++            if (drafts.stash(e, p.slot)) |to| {
+                 const tb = e.tap_at.n * @as(usize, e.c.hidden) * 2;
+-                try e.copy(e.dslots[p.slot].stash, e.bd.taps + row * tb, p.ids.len * tb); // the next draft absorbs the kept
++                try e.copy(to, e.bd.taps + row * tb, p.ids.len * tb); // the next draft absorbs the kept
+             }
+             try e.draw(&e.bd, row, p.ids.len, st.pos[p.slot] - p.ids.len + 1, e.seqs[p.slot].sampling, p.out[0..p.ids.len]);
+             row += p.ids.len;
+@@ -544,40 +506,12 @@ pub const Engine = struct {
+     pub fn restoreState(e: *Engine, id: u64) !void {
+         try e.states.restore(e.d, e.stream, &e.c, &e.st.?, e.slot, id);
+         e.seqs[e.slot].rows = 0;
+-        if (e.dslots.len > 0) {
+-            const s = &e.dslots[e.slot];
+-            s.from = e.pos(); // a kept state holds no drafter rows: the drafter's context starts again here
+-            s.to = s.from;
+-        }
++        drafts.restart(e);
+     }
+ 
+     /// Each request's kept rows absorbed (positions just below its committed length), then its block's drafts.
+     pub fn draftBlock(e: *Engine, reqs: []const Req) !void {
+-        const dr = e.drafter orelse return error.NoDraftHead;
+-        if (reqs.len > drun.max_streams) return error.Inkling2DraftShape;
+-        var bs: [drun.max_streams]drun.Block = undefined;
+-        var abs: [drun.max_streams]dmany.Absorb = undefined;
+-        var nb: usize = 0;
+-        var na: usize = 0;
+-        for (reqs) |r| {
+-            try e.bind(r.slot);
+-            const s = &e.dslots[r.slot];
+-            const at = e.pos();
+-            if (r.n > 0 and dr.many != null) {
+-                abs[na] = .{ .slot = s, .rows = r.n, .p0 = at - r.n };
+-                na += 1;
+-            } else if (r.n > 0) try dr.absorb(e.stream, s, s.stash, r.n, at - r.n);
+-            // a sampled stream's drafts race with its own keys: drafts its verify will draw, the output unchanged
+-            const race: ?drun.Race = if (e.seqs[r.slot].sampling) |sm| .{ .seed = sampler.rule(sm).seed, .inv_t = sampler.rule(sm).inv_t } else null;
+-            if (r.out.len == 0) continue;
+-            bs[nb] = .{ .slot = s, .anchor = r.anchor, .p = at, .race = race, .out = r.out };
+-            nb += 1;
+-        }
+-        // Mini: several streams in one batched pass, one alone on the per-stream kernels (same drafts); Small: released
+-        const lone = na <= 1 and nb <= 1 and (na == 0 or nb == 0 or abs[0].slot == bs[0].slot);
+-        if (dr.many != null and !lone) return dmany.pass(dr, &e.m, e.stream, e.exchange, &e.w, abs[0..na], bs[0..nb]);
+-        for (abs[0..na]) |a| try dr.absorb(e.stream, a.slot, a.slot.stash, a.rows, a.p0);
+-        if (nb > 0) try dr.draftMany(&e.m, e.stream, e.exchange, &e.w, bs[0..nb]); // every block in one pass
++        return drafts.block(e, reqs);
+     }
+ 
+     pub fn dropState(e: *Engine, id: u64) void {
+diff --git a/zig/src/families/inkling2/engine_images.zig b/zig/src/families/inkling2/engine_images.zig
+index 0dbb390f4..2a3693062 100644
+--- a/zig/src/families/inkling2/engine_images.zig
++++ b/zig/src/families/inkling2/engine_images.zig
+@@ -60,7 +60,7 @@ pub fn run(e: *Engine, a: std.mem.Allocator, io: std.Io, dir: []const u8, out: s
+         }
+         const solo = try main.greedy(e, a, p.ids, new + 8, img);
+         if (r0) try writeIds(a, io, out, p.name, solo[0..new]);
+-        if (e.drafter != null) {
++        if (ink.drafts.on(e)) {
+             const dr = try main.draftedGreedy(e, a, p.ids, new, null, img);
+             const ok = std.mem.eql(u32, solo[0..new], dr.toks[0..new]);
+             bad += @intFromBool(!ok);
+diff --git a/zig/src/families/inkling2/engine_multi.zig b/zig/src/families/inkling2/engine_multi.zig
+index 042bd3def..176ec6247 100644
+--- a/zig/src/families/inkling2/engine_multi.zig
++++ b/zig/src/families/inkling2/engine_multi.zig
+@@ -19,10 +19,11 @@ pub fn run(e: *Engine, a: std.mem.Allocator, texts: anytype, new: usize, r0: boo
+         for ([_]usize{ 1, 2, 4, 8 }) |k| {
+             e.graphs.settings.on = arm == .graphed or sampled;
+             const orc = if (arm == .oracle) &plains else null;
+-            const many = (e.drafter orelse return error.NoDraftHead).many;
+-            e.drafter.?.many = null;
++            if (!ink.drafts.on(e)) return error.NoDraftHead;
++            const many = if (e.drafter) |x| x.many else null; // DFlash2 has one pass: twice, the same drafts
++            if (e.drafter) |x| x.many = null;
+             const old = drafted(e, a, texts, k, new, orc, sampled);
+-            e.drafter.?.many = many;
++            if (e.drafter) |x| x.many = many;
+             const r = try drafted(e, a, texts, k, new, orc, sampled);
+             const ro = try old;
+             var same: usize = 0;
+diff --git a/zig/src/families/inkling2/engine_timing.zig b/zig/src/families/inkling2/engine_timing.zig
+index 00c7154a2..c9eb583a2 100644
+--- a/zig/src/families/inkling2/engine_timing.zig
++++ b/zig/src/families/inkling2/engine_timing.zig
+@@ -20,7 +20,7 @@ pub fn run(e: *Engine, a: std.mem.Allocator, io: std.Io, texts: anytype, r0: boo
+         const ms = try cell(e, a, io, texts, k, rows, .verify);
+         if (r0) std.debug.print("shared {d} streams x {d} rows ({d} rows): {d:.2} ms\n", .{ k, rows, k * rows, ms });
+     };
+-    if (e.drafter != null) for ([_]usize{ 1, 2, 4, 8 }) |k| {
++    if (ink.drafts.on(e)) for ([_]usize{ 1, 2, 4, 8 }) |k| {
+         const ms = try cell(e, a, io, texts, k, 1, .draft);
+         if (r0) std.debug.print("draft pass, {d} streams: {d:.2} ms\n", .{ k, ms });
+     };
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 8eee2396e..3c3eaf661 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -26,6 +26,12 @@ pub const native = @import("native.zig");
+ pub const dspark = @import("dspark.zig");
+ pub const dspark_ops = @import("dspark_ops.zig");
+ pub const dspark_run = @import("dspark_run.zig");
++pub const drafts = @import("drafts.zig");
++pub const dflash = @import("dflash.zig");
++pub const dflash_run = @import("dflash_run.zig");
++pub const dflash_pick = @import("dflash_pick.zig");
++pub const dflash_hot = @import("dflash_hot.zig");
++pub const dflash_chances = @import("dflash_chances.zig");
+ pub const proj_group = @import("proj_group.zig");
+ pub const prompt_e2 = @import("prompt_e2.zig");
+ 
+@@ -58,6 +64,12 @@ test {
+     _ = dspark;
+     _ = dspark_ops;
+     _ = dspark_run;
++    _ = drafts;
++    _ = dflash;
++    _ = dflash_run;
++    _ = dflash_pick;
++    _ = dflash_hot;
++    _ = dflash_chances;
+     _ = @import("profile.zig");
+     _ = @import("dspark_quant.zig");
+     _ = @import("proj_group.zig");
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 6e284181d..d0cc64301 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -2,6 +2,8 @@
+ const std = @import("std");
+ const lanes = @import("lanes");
+ const engine = @import("engine.zig");
++const draft_kind = @import("drafts.zig");
++const dfc = @import("dflash_chances.zig");
+ const follow = @import("follow.zig");
+ const image = @import("image.zig");
+ const pictures = @import("pictures.zig");
+@@ -31,11 +33,21 @@ const mini_window_costs = [_]lanes.config.Cost{
+ };
+ const mini_shared_costs = [_]lanes.config.Cost{
+     .{ .width = 1, .ms = 17.0 },  .{ .width = 2, .ms = 20.5 },  .{ .width = 4, .ms = 27.7 },  .{ .width = 8, .ms = 34.2 },
+-    .{ .width = 16, .ms = 44.5 }, .{ .width = 32, .ms = 63.1 }, .{ .width = 64, .ms = 81.7 },
++    .{ .width = 16, .ms = 45.3 }, .{ .width = 32, .ms = 63.1 }, .{ .width = 64, .ms = 81.7 },
+ };
+ /// Mini's batched draft pass (NVFP4): one stream's block, and each further stream's share of one pass.
+ const mini_pass_ms = 7.1;
+ const mini_stream_ms = 0.8;
++/// The DFlash2 pass (TF_INKLING2_DFLASH2): one stream's block, and each further stream's share (graphed, 30 Nov).
++const dflash_pass_ms = 2.3;
++const dflash_stream_ms = 0.46;
++/// The DFlash2 pass by streams for the planner's holds (one block a stream at any depth): 2.27, 2.56, 3.46, 5.52 ms.
++const dflash_hold_costs = [_]lanes.hold_price.HoldCost{
++    .{ .streams = 1, .depth = 1, .ms = 2.27 }, .{ .streams = 1, .depth = 7, .ms = 2.27 },
++    .{ .streams = 2, .depth = 1, .ms = 2.56 }, .{ .streams = 2, .depth = 7, .ms = 2.56 },
++    .{ .streams = 4, .depth = 1, .ms = 3.46 }, .{ .streams = 4, .depth = 7, .ms = 3.46 },
++    .{ .streams = 8, .depth = 1, .ms = 5.52 }, .{ .streams = 8, .depth = 7, .ms = 5.52 },
++};
+ 
+ /// TF_INKLING2_PLAIN_STREAMS, else Small 2 (its per-stream pass lost 5-10 % at 4-8 streams), Mini 4 (verify cost).
+ pub fn plainStreams(mini: bool) !u32 {
+@@ -60,6 +72,7 @@ const Lane = struct {
+     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
+     held: [max_held]u32 = undefined, // the drafter's block for the next window
+     held_n: usize = 0,
++    offered: usize = 0, // DFlash2: drafts of the last pass the last window verified (dflash_chances)
+     pictures: bool = false, // an image prompt: never resumed from or kept in the prompt cache
+ };
+ 
+@@ -74,6 +87,7 @@ pub const Lanes = struct {
+     shared: u64 = 0, // forwards that held several streams' windows
+     plain_streams: u32 = 2, // shared rounds this wide draft none (plainStreams; 0: every width drafts)
+     fixed_block: bool = false, // Mini: the shared allocator prices the pass as one block (fixedBlock)
++    chances: dfc.Chances = .{}, // DFlash2: each held draft's chance, calibrated by what landed
+ 
+     pub fn deinit(self: *Lanes) void {
+         self.lanes.deinit(self.x.e.gpa);
+@@ -95,15 +109,22 @@ pub const Lanes = struct {
+         .keep = keepFn,
+         .draft = draftFn,
+         .held = heldFn,
++        .probabilities = probabilitiesFn,
+         .release = releaseFn,
+     };
+ 
+     /// Round facts: DSpark's blocks when the pack holds the drafter, several streams' rows in one shared forward.
+     pub fn facts(self: *const Lanes) lanes.Model {
+-        const head = self.x.e.drafter != null;
++        const head = draft_kind.on(self.x.e);
+         const mini = self.x.e.c.loop != null;
++        const flash = self.x.e.dflash != null;
++        const priced = flash and self.chances.on; // the drafts priced by their own chances, the pass by streams
+         return .{
+-            .fixed_draft_block = head and mini and self.fixed_block, // Mini's pass costs about the same at any depth
++            .fixed_draft_block = priced or (head and mini and self.fixed_block), // about the same cost at any depth
++            .draft_probabilities = priced,
++            .granted_depth = priced,
++            .draft_slack = if (priced) max_held else 0,
++            .hold_costs = if (priced) &dflash_hold_costs else &.{},
+             .copy_drafts = false,
+             .exact_width = max_rows,
+             .gpu_tokens = false,
+@@ -112,8 +133,8 @@ pub const Lanes = struct {
+             .speculate_early = false,
+             .drafts = if (head) max_held else 0,
+             .draft_streams = head,
+-            .mtp_step_ms = if (head) @as(f64, if (mini) mini_pass_ms else 16.4) / max_held else 0, // 7 drafts a pass
+-            .draft_step_ms = if (head) (if (mini) mini_stream_ms else 15.9) else 0, // a further stream's share
++            .mtp_step_ms = if (head) @as(f64, if (flash) dflash_pass_ms else if (mini) mini_pass_ms else 16.4) / max_held else 0,
++            .draft_step_ms = if (head) (if (flash) dflash_stream_ms else if (mini) mini_stream_ms else 15.9) else 0,
+             .plain_streams = if (head) self.plain_streams else 0,
+             .plain_guard = head, // plain rounds compete: one-row forwards are cheap next to a draft pass
+             .window_costs = if (!head) &.{} else if (mini) &mini_window_costs else &gb10_window_costs,
+@@ -308,6 +329,7 @@ pub const Lanes = struct {
+             const drafts = if (w.held > 0) l.held[0..w.held] else w.tokens;
+             @memcpy(ids[k][1..][0..drafts.len], drafts);
+             parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows] };
++            l.offered = w.held;
+             lane[k] = l;
+         }
+         try self.x.verifyShared(parts[0..windows.len]);
+@@ -343,7 +365,7 @@ pub const Lanes = struct {
+         const self = of(ptr);
+         const t0 = if (prof.global.on) prof.global.enter() else 0;
+         defer if (prof.global.on) prof.global.leave(.draft, t0);
+-        if (self.x.e.drafter == null) return error.NoDraftHead;
++        if (!draft_kind.on(self.x.e)) return error.NoDraftHead;
+         if (requests.len > engine.max_shared) return error.TooManyStreams;
+         var reqs: [engine.max_shared]engine.Req = undefined;
+         var held: [engine.max_shared]*Lane = undefined;
+@@ -353,6 +375,11 @@ pub const Lanes = struct {
+             var keep: u32 = 0; // a short keep rides in the block step
+             if (l.pending_rows) |rows| {
+                 const k = if (r.rows) |x| x.len else l.kept orelse rows;
++                if (self.x.e.dflash != null and l.offered > 0) {
++                    const c = self.x.e.fslots[l.slot].chances[0..l.offered];
++                    self.chances.observe(r.stream.sampling != null, c, rows - 1, k);
++                }
++                l.offered = 0;
+                 if (k < rows) keep = @intCast(k) else try self.x.keep(k);
+                 l.pending_rows = null;
+                 l.kept = null;
+@@ -381,6 +408,15 @@ pub const Lanes = struct {
+         };
+     }
+ 
++    /// DFlash2: each held draft's chance of landing (dflash_chances), or false.
++    fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
++        const self = of(ptr);
++        if (self.x.e.dflash == null) return false;
++        const l = self.lanes.getPtr(s) orelse return false;
++        if (out.len > l.held_n) return false;
++        return self.chances.give(s.sampling != null, self.lanes.count(), self.x.e.fslots[l.slot].chances[0..l.held_n], out);
++    }
++
+     /// The drafter's block for the stream's next window, as held.
+     fn heldFn(ptr: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!void {
+         const l = of(ptr).lanes.getPtr(s) orelse return error.UnknownStream;
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index b21e55e91..7f98f132a 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -83,7 +83,9 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
+     const whole = @as(u64, c.vocab) * c.hidden * 2 + @as(u64, c.layers) * (@as(u64, c.experts) * c.hidden * 2 + c.experts * 4);
+     if (total < whole) return total;
+     var draft: u64 = 0;
+-    if (drafts and dspark.present(io, a, dir)) {
++    if (drafts and c.loop != null and (@import("dflash.zig").folder() catch null) != null) {
++        draft = 1 << 30; // DFlash2: its layers and head copy (NVFP4 ~0.4 GiB, bf16 ~0.9) and scratch (~0.2), est.
++    } else if (drafts and dspark.present(io, a, dir)) {
+         if (dspark.Config.read(a, io, dir, &c) catch null) |dc| draft = dspark.rankBytes(&dc, &c, p.world, c.vocab);
+     }
+     return (total - whole) / p.world + whole + draft;
+@@ -175,7 +177,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         std.process.exit(0);
+     }
+     own.link.?.asleep = cuda.tp_watch.open();
+-    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? }, .plain_streams = try ink_lanes.plainStreams(own.e.c.loop != null), .fixed_block = try ink_lanes.fixedBlock() };
++    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? }, .plain_streams = try ink_lanes.plainStreams(own.e.c.loop != null), .fixed_block = try ink_lanes.fixedBlock(), .chances = try @import("dflash_chances.zig").Chances.init() };
+     if (lim) |l| own.offer = try pictures.Offer.init(gpa, io, l);
+     return .{
+         .backend = own.lanes.backend(),
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 1bc2f0c0a..2ccdfec16 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -292,6 +292,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_E2_LOOP", .scope = .inkling2, .kind = .u64, .max = 2, .forms = "0, 1 or 2 (1: Mini's prompt passes take the E2 loop kernels, 2: with the 8-warp blend; default 1)" },
+     .{ .name = "TF_INKLING2_E2_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: Mini's prompt passes take the E2 mma row dots; default 1)" },
+     .{ .name = "TF_INKLING2_E2_PROJ", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: Mini's prompt passes take the E2 prompt GEMM; default 0)" },
++    .{ .name = "TF_INKLING2_DFLASH2", .scope = .inkling2, .kind = .path, .forms = "the DFlash2 draft model's folder without control characters (unset: the pack's DSpark drafter)" },
++    .{ .name = "TF_INKLING2_DFLASH2_HOT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0 gives the DFlash2 draft head every vocabulary row; default 1, the 64K hot rows)" },
++    .{ .name = "TF_INKLING2_DFLASH2_CHANCES", .scope = .inkling2, .kind = .size, .max = 2, .forms = "0, 1 or 2 (DFlash2 drafts priced by their calibrated chances: 0 never, 1 a lone stream, 2 every stream; default 1)" },
+ };
+ 
+ /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 0beb9019a..61f5c4c6e 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -222,6 +222,9 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_E2_LOOP", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_E2_ROWS", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_E2_PROJ", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DFLASH2", .raw = "/models/dflash2", .n = 0 },
++    .{ .name = "TF_INKLING2_DFLASH2_HOT", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_DFLASH2_CHANCES", .raw = "2", .n = 2 },
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
+diff --git a/zig/tests/cuda/contract_inkling2.zig b/zig/tests/cuda/contract_inkling2.zig
+index c401ac6e6..ae0e09339 100644
+--- a/zig/tests/cuda/contract_inkling2.zig
++++ b/zig/tests/cuda/contract_inkling2.zig
+@@ -10,6 +10,7 @@ pub const Set = struct {
+     attn: @import("contract_inkling2_attn.zig").Set = .{},
+     ops: @import("contract_inkling2_ops.zig").Set = .{},
+     dspark: @import("contract_inkling2_dspark.zig").Set = .{},
++    dflash: @import("contract_inkling2_dflash.zig").Set = .{},
+     experts: @import("contract_inkling2_experts.zig").Set = .{},
+     loop: @import("contract_inkling2_loop.zig").Set = .{},
+     group5: @import("contract_inkling2_group5.zig").Set = .{},
+@@ -25,6 +26,8 @@ pub const Set = struct {
+         errdefer set.ops.deinit();
+         try set.dspark.init(gpu, s, a, list);
+         errdefer set.dspark.deinit();
++        try set.dflash.init(gpu, s, a, list);
++        errdefer set.dflash.deinit();
+         try set.experts.init(gpu, s, a, list);
+         errdefer set.experts.deinit();
+         try set.loop.init(gpu, s, a, list);
+@@ -37,6 +40,7 @@ pub const Set = struct {
+         set.group5.deinit();
+         set.loop.deinit();
+         set.experts.deinit();
++        set.dflash.deinit();
+         set.dspark.deinit();
+         set.ops.deinit();
+         set.attn.deinit();
+diff --git a/zig/tests/cuda/contract_inkling2_dflash.zig b/zig/tests/cuda/contract_inkling2_dflash.zig
+new file mode 100644
+index 000000000..36c03928f
+--- /dev/null
++++ b/zig/tests/cuda/contract_inkling2_dflash.zig
+@@ -0,0 +1,135 @@
++//! Inkling 2 Mini's DFlash2 conv (inkling2/dflash.cu) under the contract, with a control.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const check = @import("check.zig");
++const dfr = @import("inkling2").dflash_run;
++const rig_ = @import("contract_rig.zig");
++const ref = @import("contract_minimax_glue_ref.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const Iv = ref.Iv;
++const Sums = ref.Sums;
++
++const H = 2304; // the drafter's width
++const groups = H / 16;
++const block = 8;
++
++/// Block rows (8 a stream, 1 to 16 streams) x the drafter's width: no sums, one product pair a channel.
++pub fn convSpec(add: bool, swapped: bool) c.Spec {
++    const served = &[_]c.Shape{ .{ .rows = 8, .n = H, .k = 1 }, .{ .rows = 16, .n = H, .k = 1 }, .{ .rows = 32, .n = H, .k = 1 }, .{ .rows = 64, .n = H, .k = 1 }, .{ .rows = 128, .n = H, .k = 1 } };
++    const name = if (swapped)
++        "inkling2 dflash control: the conv reads the other side's dynamic taps"
++    else if (add)
++        "inkling2 dflash tf_ink2_dfl_conv added (an output conv onto the residual, rounded twice)"
++    else
++        "inkling2 dflash tf_ink2_dfl_conv stored (an input conv, rounded once)";
++    return .{ .name = name, .accum = .none, .depth = ref.noSums, .out = .bf16, .served = served };
++}
++
++/// y[t] = (base[0] + dyn[t][which][0][g]) * z[t] + (base[1] + dyn[t][which][1][g]) * z[t - 1] (row 0 of a block: the
++/// first term alone); stored as bf16(y), or added as bf16(out + bf16(y)).
++pub const Conv = struct {
++    f: cuda.Function,
++    add: bool = false,
++    /// control: the device reads dyn's other side (which ^ 1); the reference keeps its own
++    swapped: bool = false,
++    shape: c.Shape = undefined,
++    z: []u16 = &.{},
++    dyn: []u16 = &.{},
++    base: []u16 = &.{},
++    o0: []u16 = &.{},
++    dev: [3]u64 = @splat(0),
++    out: u64 = 0,
++
++    const which: i32 = 1;
++
++    pub fn spec(self: *const Conv) c.Spec {
++        return convSpec(self.add, self.swapped);
++    }
++
++    pub fn control(self: *const Conv) ?g.Gate {
++        return if (self.swapped) .shapes else null;
++    }
++
++    pub fn free(self: *Conv, a: std.mem.Allocator) void {
++        for ([_][]u16{ self.z, self.dyn, self.base, self.o0 }) |x| a.free(x);
++        self.z = &.{};
++        self.dyn = &.{};
++        self.base = &.{};
++        self.o0 = &.{};
++    }
++
++    /// z in [-4, 4), taps and bases in [-1, 1), the residual in [-8, 8); non-finite: a NaN, +Inf and -Inf in z, a NaN tap.
++    pub fn prepare(self: *Conv, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
++        if (shape.rows == 0 or shape.rows % block != 0 or shape.n != H) return false;
++        self.free(a);
++        self.shape = shape;
++        const rows = shape.rows;
++        self.z = try ref.bfs(a, rng, rows * H, -4, 4);
++        self.dyn = try ref.bfs(a, rng, rows * 4 * groups, -1, 1);
++        self.base = try ref.bfs(a, rng, 2 * H, -1, 1);
++        self.o0 = try ref.bfs(a, rng, rows * H, -8, 8);
++        if (fill == .nonfinite) {
++            self.z[3] = c.toBf16(ref.nan);
++            if (rows > 1) self.z[H + 7] = c.toBf16(ref.inf);
++            if (rows > 2) self.z[2 * H + H / 2] = c.toBf16(-ref.inf);
++            self.dyn[4 * groups + 2 * groups + 5] = c.toBf16(ref.nan); // row 1, side 1, tap 0, group 5
++        }
++        const d = try a.dupe(u16, self.dyn);
++        defer a.free(d);
++        if (self.swapped) for (0..rows) |r| for (0..2 * groups) |i| {
++            std.mem.swap(u16, &d[r * 4 * groups + i], &d[r * 4 * groups + 2 * groups + i]);
++        };
++        self.dev[0] = try ref.input(rig, self.z);
++        self.dev[1] = try ref.input(rig, d);
++        self.dev[2] = try ref.input(rig, self.base);
++        self.out = try rig.output(rows * H * 2);
++        return true;
++    }
++
++    pub fn run(self: *Conv, rig: *rig_.Rig) !void {
++        if (self.add) try ref.restore(rig, self.out, std.mem.sliceAsBytes(self.o0)); // read and written in place
++        try dfr.convRows(self.f, rig.s, self.dev[0], self.dev[1], which, self.dev[2], self.out, self.add, self.shape.rows);
++    }
++
++    pub fn count(self: *const Conv) usize {
++        return self.shape.rows * H;
++    }
++
++    pub fn solve(self: *const Conv, _: std.mem.Allocator, _: Sums, out: []Iv) !void {
++        for (0..self.shape.rows) |r| {
++            const dr = self.dyn[r * 4 * groups + @as(usize, which) * 2 * groups ..][0 .. 2 * groups];
++            for (0..H) |ch| {
++                const gi = ch / 16;
++                var y = Iv.of(ref.bf(self.base[ch])).add(Iv.of(ref.bf(dr[gi]))).mul(Iv.of(ref.bf(self.z[r * H + ch])));
++                if (r % block > 0) {
++                    const w = Iv.of(ref.bf(self.base[H + ch])).add(Iv.of(ref.bf(dr[groups + gi])));
++                    y = y.add(w.mul(Iv.of(ref.bf(self.z[(r - 1) * H + ch]))));
++                }
++                out[r * H + ch] = if (self.add) Iv.of(ref.bf(self.o0[r * H + ch])).add(y.bf()).bf() else y.bf();
++            }
++        }
++    }
++};
++
++/// The DFlash2 registrations: the stored and added conv, then the control.
++pub const Set = struct {
++    mod: cuda.Module = undefined,
++    convs: [3]ref.Gated(Conv) = undefined,
++
++    pub fn init(set: *Set, gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel)) !void {
++        set.mod = try cuda.Module.load(gpu.d, cuda.kernels.inkling2_dflash);
++        errdefer set.mod.unload();
++        const f = try set.mod.function("tf_ink2_dfl_conv");
++        const rig: rig_.Rig = .{ .gpu = gpu, .s = s };
++        for (&set.convs, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .f = f, .add = i == 1, .swapped = i == 2 } };
++        for (&set.convs) |*x| try list.append(a, x.kernel());
++    }
++
++    pub fn deinit(set: *Set) void {
++        for (&set.convs) |*x| x.deinit();
++        set.mod.unload();
++    }
++};
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index f890b939e..c8394ced5 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -32,7 +32,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "nemo_audio", "moss_image", "idol", "idol_decoder", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_pfa2", "inkling2_ploop", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_pfa2", "inkling2_ploop", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop", "inkling2_dflash" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     if (std.mem.eql(u8, name, "contract_controls")) return if (options.controls) &controls.bytes else &.{};
+     return error.UnknownContractImage;
+-- 
+2.53.0
+

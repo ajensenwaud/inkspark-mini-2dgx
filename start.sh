@@ -14,8 +14,12 @@ rank_cmd() {   # RANK: the docker command that starts one rank
   local NCCL_IFNAME=$NCCL_IFNAME NCCL_HCA=$NCCL_HCA
   [[ $1 == 1 ]] && NCCL_IFNAME=$WORKER_IFNAME NCCL_HCA=$WORKER_HCA
   [[ "$VISION" == 1 ]] && serve+=" --vision"
-  [[ "$DRAFTER" == 1 ]] || serve+=" --no-drafts"
-  echo "docker run -d --name $CONTAINER-r$1 --gpus all --network host --ipc host" \
+  [[ "$DRAFTER" == dflash2 || "$DRAFTER" == dspark ]] || serve+=" --no-drafts"
+  local draft=""
+  [[ "$DRAFTER" == dflash2 ]] && draft="-v $DFLASH2_DIR:/drafter:ro -e TF_INKLING2_DFLASH2=/drafter -e TF_INKLING2_DFLASH2_BV=$DFLASH2_BV"
+  local secret=""   # builds from main need the same key file on both ranks (serve --rank-secret)
+  [[ -n "${RANK_SECRET:-}" ]] && secret="-v $RANK_SECRET:/rank-secret:ro" && serve+=" --rank-secret /rank-secret"
+  echo "docker run -d --name $CONTAINER-r$1 --gpus all --network host --ipc host $secret" \
        "--device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1" \
        "-e TF_INKLING2_RANK=$1 -e TF_INKLING2_WORLD=2 -e NCCL_COMM_ID=$MASTER:$MASTER_PORT" \
        "-e NCCL_SOCKET_IFNAME=$NCCL_IFNAME -e NCCL_IB_DISABLE=1 -e NCCL_RUNTIME_CONNECT=0" \
@@ -23,7 +27,7 @@ rank_cmd() {   # RANK: the docker command that starts one rank
        "-e TENSORFOLD_MEMORY_RESERVE_GIB=$RESERVE_GIB ${TF_INKLING2_PROFILE:+-e TF_INKLING2_PROFILE=$TF_INKLING2_PROFILE}" \
        "${DRAFT_WEIGHTS:+-e TF_INKLING2_DRAFT_WEIGHTS=$DRAFT_WEIGHTS} ${KV:+-e TF_INKLING2_KV=$KV}" \
        "${PLAIN_STREAMS:+-e TF_INKLING2_PLAIN_STREAMS=$PLAIN_STREAMS}" \
-       "-v $MODEL_DIR:/model:ro -v $TF_DIR/zig-out:/tf:ro" \
+       "-v $MODEL_DIR:/model:ro -v $TF_DIR/zig-out:/tf:ro $draft" \
        "--entrypoint /tf/native/bin/tensorfold-native $IMAGE $serve"
 }
 
@@ -46,6 +50,7 @@ take_lock() {   # GPU_LOCK MIN_FREE_GIB: refuse a busy node, else write the serv
 [[ "${1:-}" == restart ]] && ./stop.sh
 [[ -x "$TF_DIR/zig-out/native/bin/tensorfold-native" ]] || die "no build in $TF_DIR: run scripts/prepare.sh"
 [[ -f "$MODEL_DIR/config.json" ]] || die "no pack in $MODEL_DIR: run scripts/fetch_pack.sh"
+[[ "$DRAFTER" != dflash2 || -f "$DFLASH2_DIR/model.safetensors" ]] || die "no DFlash2 drafter in $DFLASH2_DIR: run scripts/fetch_dflash2.sh"
 if [[ "${SKIP_LOCK:-0}" != 1 ]]; then
   msg=$(take_lock "$GPU_LOCK" "$MIN_FREE_GIB") || die "head: $msg"
   msg=$(ssh "$WORKER" "$(declare -f take_lock); take_lock '$GPU_LOCK' '$MIN_FREE_GIB'" </dev/null) \

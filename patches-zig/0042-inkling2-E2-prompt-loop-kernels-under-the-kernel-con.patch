@@ -1,0 +1,556 @@
+From de2c7e5b61ad622304fbc33e081c403267c1f762 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:45:10 +1100
+Subject: [PATCH 42/42] inkling2: E2 prompt loop kernels under the kernel
+ contract
+
+tf_ink2_ploop_mix and tf_ink2_ploop_blend / _blend8 get tests beside loop.cu's
+kernels, with a wrong-source mix and a swapped-gate blend as controls.
+Records: nvcc 13.3 for all five SMs, 13.0 pending.
+---
+ .../core/contract/inkling2_loop_records.zig   |   6 +-
+ .../contract/measurements/pending_133.zig     |   3 +
+ zig/tests/cuda/contract_inkling2_loop.zig     |  16 +-
+ zig/tests/cuda/contract_inkling2_loop_e2.zig  | 384 ++++++++++++++++++
+ .../cuda/contract_inkling2_loop_gate.zig      |   8 +-
+ zig/tests/cuda/contract_limits.zig            |   2 +-
+ 6 files changed, 411 insertions(+), 8 deletions(-)
+ create mode 100644 zig/tests/cuda/contract_inkling2_loop_e2.zig
+
+diff --git a/zig/src/core/contract/inkling2_loop_records.zig b/zig/src/core/contract/inkling2_loop_records.zig
+index a9562599e..fdafbed7d 100644
+--- a/zig/src/core/contract/inkling2_loop_records.zig
++++ b/zig/src/core/contract/inkling2_loop_records.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2 Mini's inkling2_loop image (loop.cu): every SM's compile records (nvcc 13.0; 13.2 pending).
++//! Inkling 2 Mini's inkling2_loop and inkling2_ploop images: every SM's compile records (nvcc 13.0; 13.2 pending).
+ const registry = @import("registry.zig");
+ 
+ /// nvcc 13.0's usage (nvcc -cubin per SM at the image's flags); 13.2 pending, 13.3 in measurements/pending_133.zig.
+@@ -11,6 +11,10 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_mix", .symbol = "tf_ink2_loop_mix", .image = "inkling2_loop", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 86, .static = 4816, .bound = 512 }, .{ .regs = 64, .static = 4816, .bound = 512 }, .{ .regs = 64, .static = 4816, .bound = 512 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_norm", .symbol = "tf_ink2_loop_norm", .image = "inkling2_loop", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 17, .static = 128, .bound = 512 }, .{ .regs = 18, .static = 128, .bound = 512 }, .{ .regs = 18, .static = 128, .bound = 512 }, .{ .regs = 22, .static = 128, .bound = 512 }, .{ .regs = 22, .static = 128, .bound = 512 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 loop tf_ink2_loop_bank", .symbol = "tf_ink2_loop_bank", .image = "inkling2_loop", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 18, .static = 0, .bound = 256 }, .{ .regs = 18, .static = 0, .bound = 256 } }, .later_pending = true },
++    // Mini's E2 prompt loop (loop_prompt.cu, image inkling2_ploop): nvcc 13.3's usage; 13.0 has not built it
++    .{ .launch = .{ .name = "inkling2 loop tf_ink2_ploop_mix", .symbol = "tf_ink2_ploop_mix", .image = "inkling2_ploop", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 102, .static = 1216, .bound = 256 }, .{ .regs = 108, .static = 1216, .bound = 256 }, .{ .regs = 108, .static = 1216, .bound = 256 }, .{ .regs = 112, .static = 1216, .bound = 256 }, .{ .regs = 112, .static = 1216, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2 loop tf_ink2_ploop_blend", .symbol = "tf_ink2_ploop_blend", .image = "inkling2_ploop", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2 loop tf_ink2_ploop_blend8", .symbol = "tf_ink2_ploop_blend8", .image = "inkling2_ploop", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 } }, .later_pending = true },
+ };
+ /// nvcc 13.2's: pending (no 13.2 compiler measured).
+ pub const cuda_132 = [_]registry.Override{};
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 7297b4708..9d80f38ca 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -111,4 +111,7 @@ pub const records = [_]Override{
+     .{ .name = "inkling2_pfa2 tf_ink2_proj_t", .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 } } },
+     .{ .name = "inkling2 rows tf_ink2_rowdot_tc32", .usage = .{ .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 } } },
+     .{ .name = "inkling2 rows tf_ink2_rowdot_tc16", .usage = .{ .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 } } },
++    .{ .name = "inkling2 loop tf_ink2_ploop_mix", .usage = .{ .{ .regs = 102, .static = 1216, .bound = 256 }, .{ .regs = 108, .static = 1216, .bound = 256 }, .{ .regs = 108, .static = 1216, .bound = 256 }, .{ .regs = 112, .static = 1216, .bound = 256 }, .{ .regs = 112, .static = 1216, .bound = 256 } } },
++    .{ .name = "inkling2 loop tf_ink2_ploop_blend", .usage = .{ .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 }, .{ .regs = 128, .static = 1088, .bound = 512 } } },
++    .{ .name = "inkling2 loop tf_ink2_ploop_blend8", .usage = .{ .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 }, .{ .regs = 255, .static = 576, .bound = 256 } } },
+ };
+diff --git a/zig/tests/cuda/contract_inkling2_loop.zig b/zig/tests/cuda/contract_inkling2_loop.zig
+index 6530f7835..ee6f6a20b 100644
+--- a/zig/tests/cuda/contract_inkling2_loop.zig
++++ b/zig/tests/cuda/contract_inkling2_loop.zig
+@@ -1,4 +1,4 @@
+-//! Mini's loop kernels (inkling2/loop.cu) under the contract, each control after the kernel it breaks.
++//! Mini's loop kernels (inkling2/loop.cu, loop_prompt.cu) under the contract, each control after the kernel it breaks.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const check = @import("check.zig");
+@@ -7,12 +7,14 @@ const lp = @import("inkling2").loop;
+ const ref = @import("contract_inkling2_ops_ref.zig");
+ const ops = @import("contract_inkling2_loop_ops.zig");
+ const gate = @import("contract_inkling2_loop_gate.zig");
++const e2 = @import("contract_inkling2_loop_e2.zig");
+ 
+ const G = ref.Gated;
+-const groups = .{ "msgs", "downs", "blends", "mixes", "norms", "banks" };
++const groups = .{ "msgs", "downs", "blends", "mixes", "norms", "banks", "pmixes", "pblends" };
+ 
+ pub const Set = struct {
+     k: lp.Kernels = undefined,
++    k2: @import("inkling2").prompt_e2.Kernels = undefined,
+     loaded: bool = false,
+     msgs: [3]G(gate.Msg) = undefined,
+     downs: [4]G(gate.Down) = undefined,
+@@ -20,10 +22,16 @@ pub const Set = struct {
+     mixes: [3]G(ops.Mix) = undefined,
+     norms: [2]G(ops.Norm) = undefined,
+     banks: [2]G(ops.Bank) = undefined,
++    pmixes: [4]G(e2.PMix) = undefined,
++    pblends: [3]G(e2.PBlend) = undefined,
+ 
+     /// Every registration appended to `list`.
+     pub fn init(set: *Set, gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel)) !void {
+         set.k = try lp.Kernels.load(gpu.d);
++        set.k2 = @import("inkling2").prompt_e2.Kernels.load(gpu.d) catch |err| {
++            set.k.unload();
++            return err;
++        };
+         set.loaded = true;
+         const k = &set.k;
+         const rig: @import("contract_rig.zig").Rig = .{ .gpu = gpu, .s = s };
+@@ -33,12 +41,16 @@ pub const Set = struct {
+         for (&set.mixes, [_]ops.Form{ .attn, .mlp, .mlp }, 0..) |*x, f, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .form = f, .short = i == 2 } };
+         for (&set.norms, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .one = i == 1 } };
+         for (&set.banks, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .wrong = i == 1 } };
++        const pm = [_]struct { e2.Form, e2.View }{ .{ .attn, .pair }, .{ .mlp, .pair }, .{ .attn, .h }, .{ .attn, .pair } };
++        for (&set.pmixes, pm, 0..) |*x, f, i| x.* = .{ .rig = rig, .k = .{ .kern = &set.k2, .form = f[0], .view = f[1], .wrong = i == 3 } };
++        for (&set.pblends, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = &set.k2, .eight = i == 1, .swapped = i == 2 } };
+         inline for (groups) |f| for (&@field(set, f)) |*x| try list.append(a, x.kernel());
+     }
+ 
+     pub fn deinit(set: *Set) void {
+         if (!set.loaded) return;
+         inline for (groups) |f| for (&@field(set, f)) |*x| x.deinit();
++        set.k2.unload();
+         set.k.unload();
+         set.loaded = false;
+     }
+diff --git a/zig/tests/cuda/contract_inkling2_loop_e2.zig b/zig/tests/cuda/contract_inkling2_loop_e2.zig
+new file mode 100644
+index 000000000..0a78cdbe6
+--- /dev/null
++++ b/zig/tests/cuda/contract_inkling2_loop_e2.zig
+@@ -0,0 +1,384 @@
++//! Mini's E2 prompt loop kernels under the contract (loop_prompt.cu: ploop_mix, ploop_blend, ploop_blend8).
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const rig_ = @import("contract_rig.zig");
++const ref = @import("contract_inkling2_ops_ref.zig");
++const gate = @import("contract_inkling2_loop_gate.zig");
++const ink = @import("inkling2");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const Iv = ref.Iv;
++const Sums = ref.Sums;
++const E2 = ink.prompt_e2;
++const W = ink.loop.width;
++const R = 64; // gate_rank
++const P = 2 * W;
++const sources = 2;
++const max_blocks = 8;
++
++/// loop_prompt.cu's Mix and Blend, field for field.
++const Mix = extern struct { blocks: [max_blocks]u64 = @splat(0), partial: u64, query: u64, bank: u64, lq: u64, h: u64, pair: u64, coef: u64, rs: u64, n_blocks: i32, partial_bf16: i32, nq: i32, rows: i32, sources: i32, gates: i32, scale: f32, eps: f32 };
++const Blend = extern struct { h: u64, h_gate: i64, bank: u64, coef: u64, rs: u64, g: u64, out: u64, rows: i32, gates: i32, sources: i32, eps: f32 };
++const Norms = extern struct { w: [3]u64 };
++
++fn launch(f: cuda.Function, s: cuda.Stream, blocks: usize, threads: u32, a: *cuda.Args) !void {
++    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = threads } }, s, a);
++}
++
++/// A thread's 9 values in order, its warp's 5 shuffles, the 8 warp sums in order (every ploop_mix total).
++fn mixDepth(_: c.Shape) usize {
++    return 9 + 5 + 8;
++}
++
++/// The kernel's softmax: fmaxf's maximum, expf of each less it, a sum in order, a division.
++fn softmax(l: []Iv) void {
++    var m = l[0];
++    for (l[1..]) |v| m = .{ .m = @max(m.m, v.m), .lo = @max(m.lo, v.lo), .hi = @max(m.hi, v.hi) };
++    var e: [max_blocks + 1]Iv = undefined;
++    var t = Iv.of(0);
++    for (l, 0..) |v, j| {
++        e[j] = v.sub(m).exp();
++        t = t.add(e[j]);
++    }
++    for (l, 0..) |*v, j| v.* = e[j].div(t);
++}
++
++/// A visit's form: attention's (3 queries and gates, bf16 partial) or the MLP's (one each, fp32 residual).
++pub const Form = enum { attn, mlp };
++
++/// ploop_mix's outputs, one registration each: the gates' down inputs (bf16) and the raw mixes (fp32).
++pub const View = enum { pair, h };
++
++/// Rows x hidden x entries (completed blocks + the partial); the control is told one bank source.
++pub fn mixSpec(f: Form, v: View, wrong: bool) c.Spec {
++    const served = &[_]c.Shape{ .{ .rows = 2048, .n = W, .k = 9 }, .{ .rows = 37, .n = W, .k = 3 }, .{ .rows = 1, .n = W, .k = 5 }, .{ .rows = 128, .n = W, .k = 1 } };
++    const names = [2][2][]const u8{
++        .{ "inkling2 loop tf_ink2_ploop_mix attention down inputs (E2: mix and messages a row, bf16)", "inkling2 loop tf_ink2_ploop_mix attention mixes (E2: 3 queries, fp32)" },
++        .{ "inkling2 loop tf_ink2_ploop_mix MLP down inputs (E2: mix and message a row, bf16)", "inkling2 loop tf_ink2_ploop_mix MLP mixes (E2: 1 query, fp32)" },
++    };
++    if (wrong) return .{ .name = "control: inkling2 loop tf_ink2_ploop_mix told one bank source", .accum = .f32, .depth = mixDepth, .out = .bf16, .served = served[1..2] };
++    return .{ .name = names[@backingInt(f)][@backingInt(v)], .accum = .f32, .depth = mixDepth, .out = if (v == .pair) .bf16 else .f32, .served = served };
++}
++
++pub const PMix = struct {
++    kern: *const E2.Kernels,
++    form: Form,
++    view: View = .pair,
++    wrong: bool = false,
++    shape: c.Shape = undefined,
++    blocks: []u16 = &.{},
++    part: []f32 = &.{},
++    query: []f32 = &.{},
++    bank: []f32 = &.{},
++    lq: []f32 = &.{},
++    args: Mix = undefined,
++
++    pub const sums = {};
++
++    pub fn spec(self: *const PMix) c.Spec {
++        return mixSpec(self.form, self.view, self.wrong);
++    }
++
++    pub fn control(self: *const PMix) ?g.Gate {
++        return if (self.wrong) .shapes else null;
++    }
++
++    pub fn free(self: *PMix, a: std.mem.Allocator) void {
++        a.free(self.blocks);
++        inline for (.{ "part", "query", "bank", "lq" }) |f| a.free(@field(self, f));
++        self.blocks = &.{};
++        inline for (.{ "part", "query", "bank", "lq" }) |f| @field(self, f) = &.{};
++    }
++
++    fn nq(self: *const PMix) usize {
++        return if (self.form == .attn) 3 else 1;
++    }
++
++    /// loop_ops.Mix's entries and queries, loop_gate.Msg's bank and message queries (stress: integers, zero queries).
++    pub fn prepare(self: *PMix, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
++        if (shape.rows == 0 or shape.n != W or shape.k < 1 or shape.k > max_blocks + 1) return false;
++        self.free(a);
++        self.shape = shape;
++        const rows = shape.rows;
++        const nb = shape.k - 1;
++        const stress = fill == .stress;
++        const bfp = self.form == .attn;
++        const q = self.nq();
++        self.blocks = try a.alloc(u16, nb * rows * W);
++        for (self.blocks, 0..) |*v, i| v.* = c.toBf16(if (stress) ref.int(rng, -48, 48) else (rng.float(f32) * 4 - 2) * (if (i % 61 == 5) @as(f32, 8) else 1));
++        self.part = try a.alloc(f32, rows * W);
++        for (self.part, 0..) |*v, i| {
++            v.* = if (stress) ref.int(rng, -48, 48) else (rng.float(f32) * 4 - 2) * (if (i % 53 == 1) @as(f32, 8) else 1);
++            if (bfp) v.* = c.fromBf16(c.toBf16(v.*));
++        }
++        self.query = try a.alloc(f32, q * W);
++        for (self.query) |*v| v.* = if (stress) ref.int(rng, -4, 4) else rng.float(f32) * 2 - 1;
++        self.bank = try a.alloc(f32, rows * sources * W);
++        for (self.bank, 0..) |*v, i| v.* = if (stress) ref.int(rng, -48, 48) else (rng.float(f32) * 6 - 3) * (if (i % 41 == 7) @as(f32, 8) else 1);
++        self.lq = try a.alloc(f32, q * W);
++        for (self.lq) |*v| v.* = if (stress) 0 else rng.float(f32) * 2 - 1;
++        if (fill == .nonfinite) {
++            if (nb > 0) ref.plant(u16, self.blocks[(nb - 1) * rows * W ..][0 .. rows * W], 1, W, ref.asBf);
++            if (rows > 1) ref.plant(f32, self.part[W..], @min(rows - 1, 3), W, ref.asF32);
++            ref.plant(f32, self.bank, @min(rows * sources, 4), W, ref.asF32);
++        }
++        var m: Mix = .{ .partial = 0, .query = 0, .bank = 0, .lq = 0, .h = 0, .pair = 0, .coef = 0, .rs = 0, .n_blocks = @intCast(nb), .partial_bf16 = @intFromBool(bfp), .nq = @intCast(q), .rows = @intCast(rows), .sources = sources, .gates = @intCast(q), .scale = @floatCast(std.math.pow(f64, W, -0.5)), .eps = ref.eps };
++        for (0..nb) |j| m.blocks[j] = try ref.input(rig, self.blocks[j * rows * W ..][0 .. rows * W]);
++        if (bfp) {
++            const h = try a.alloc(u16, rows * W);
++            defer a.free(h);
++            for (h, self.part) |*d, v| d.* = c.toBf16(v);
++            m.partial = try ref.input(rig, h);
++        } else m.partial = try ref.input(rig, self.part);
++        m.query = try ref.input(rig, self.query);
++        m.bank = try ref.input(rig, self.bank);
++        m.lq = try ref.input(rig, self.lq);
++        const hb = q * rows * W * 4;
++        const pb = rows * q * P * 2;
++        m.h = if (self.view == .h and !self.wrong) try rig.output(hb) else try rig.scratch(hb);
++        m.pair = if (self.view == .pair or self.wrong) try rig.output(pb) else try rig.scratch(pb);
++        m.coef = try rig.scratch(rows * q * 4 * 4);
++        m.rs = try rig.scratch(rows * 4 * 4);
++        self.args = m;
++        return true;
++    }
++
++    pub fn run(self: *PMix, rig: *rig_.Rig) !void {
++        var m = self.args;
++        if (self.wrong) m.sources -= 1;
++        var a: cuda.Args = .{};
++        a.add(m);
++        try launch(self.kern.mix, rig.s, self.shape.rows, 256, &a);
++    }
++
++    pub fn count(self: *const PMix) usize {
++        return self.shape.rows * self.nq() * @as(usize, if (self.view == .pair or self.wrong) P else W);
++    }
++
++    fn at(self: *const PMix, j: usize, r: usize, col: usize) f64 {
++        const nb = self.shape.k - 1;
++        return if (j < nb) ref.bf(self.blocks[(j * self.shape.rows + r) * W + col]) else self.part[r * W + col];
++    }
++
++    /// The mix (loop_ops.Mix's sums), then per gate loop_gate.Msg's message and both halves' norms over that mix.
++    pub fn solve(self: *const PMix, a: std.mem.Allocator, s: Sums, out: []Iv) !void {
++        const rows = self.shape.rows;
++        const n = self.shape.k;
++        const q = self.nq();
++        const terms = try a.alloc(Iv, W);
++        defer a.free(terms);
++        const scratch = try a.alloc(f64, W);
++        defer a.free(scratch);
++        const h = try a.alloc(Iv, q * W);
++        defer a.free(h);
++        const e = try a.alloc(Iv, sources * W);
++        defer a.free(e);
++        const mv = try a.alloc(Iv, W);
++        defer a.free(mv);
++        const d = mixDepth(self.shape);
++        const st = ref.later(s);
++        const root = Iv.of(W).rsqrt();
++        const scale = Iv.of(@as(f32, @floatCast(std.math.pow(f64, W, -0.5))));
++        for (0..rows) |r| {
++            var rr: [max_blocks + 1]Iv = undefined;
++            var w: [3][max_blocks + 1]Iv = undefined;
++            for (0..n) |j| {
++                for (terms, 0..) |*t, col| t.* = Iv.of(self.at(j, r, col)).mul(Iv.of(self.at(j, r, col)));
++                rr[j] = ref.rms(s.sum(terms, d, scratch), W, 1e-6);
++                for (0..q) |qi| {
++                    for (terms, 0..) |*t, col| t.* = Iv.of(self.at(j, r, col)).mul(Iv.of(self.query[qi * W + col]));
++                    w[qi][j] = s.sum(terms, d, scratch).mul(rr[j]).mul(root);
++                }
++            }
++            for (0..q) |qi| softmax(w[qi][0..n]);
++            for (0..q) |qi| for (h[qi * W ..][0..W], 0..) |*o, col| {
++                var acc = Iv.of(0);
++                for (0..n) |j| acc = acc.add(w[qi][j].mul(Iv.of(self.at(j, r, col)).mul(rr[j])));
++                o.* = acc;
++            };
++            if (self.view == .h and !self.wrong) {
++                for (0..q) |qi| @memcpy(out[(qi * rows + r) * W ..][0..W], h[qi * W ..][0..W]);
++                continue;
++            }
++            for (0..sources) |src| {
++                const b = self.bank[(r * sources + src) * W ..][0..W];
++                for (terms, b) |*t, v| t.* = Iv.of(v).mul(Iv.of(v));
++                const rs = ref.rms(s.sum(terms, d, scratch), W, ref.eps);
++                for (e[src * W ..][0..W], b) |*x, v| x.* = Iv.of(v).mul(rs);
++            }
++            for (0..q) |gi| {
++                const hv = h[gi * W ..][0..W]; // gate gi reads mix gi (one mix for the MLP's one gate)
++                for (terms, hv) |*t, x| t.* = ref.sq(x);
++                const rh = ref.rms(st.sum(terms, d, scratch), W, ref.eps);
++                var p: [sources]Iv = undefined;
++                for (0..sources) |src| {
++                    for (terms, self.lq[gi * W ..][0..W], e[src * W ..][0..W]) |*t, lv, x| t.* = Iv.of(lv).mul(x);
++                    p[src] = st.sum(terms, d, scratch).mul(scale);
++                }
++                softmax(&p);
++                for (mv, 0..) |*x, j| {
++                    var acc = Iv.of(0);
++                    for (0..sources) |src| acc = acc.add(p[src].mul(e[src * W + j]));
++                    x.* = acc;
++                }
++                for (terms, mv) |*t, x| t.* = ref.sq(x);
++                const rm = ref.rms(st.sum(terms, d, scratch), W, ref.eps);
++                const o = r * q + gi;
++                for (out[o * P ..][0..W], hv) |*y, x| y.* = x.mul(rh).bf();
++                for (out[o * P + W ..][0..W], mv) |*y, x| y.* = x.mul(rm).bf();
++            }
++        }
++    }
++};
++
++/// Sum of squares in the kernel's order; F g and M g: four mma k-steps of 16, the chain bound doubled (at most 9).
++fn blendDepth(warps: usize) usize {
++    return 2 * W / (8 * warps) + 2 + warps;
++}
++
++fn depth16(_: c.Shape) usize {
++    return blendDepth(16);
++}
++
++fn depth8(_: c.Shape) usize {
++    return blendDepth(8);
++}
++
++/// Rows x hidden x gates; the control swaps forget and gain.
++pub fn blendSpec(eight: bool, swapped: bool) c.Spec {
++    const served = &[_]c.Shape{ .{ .rows = 2048, .n = W, .k = 3 }, .{ .rows = 37, .n = W, .k = 1 }, .{ .rows = 16, .n = W, .k = 3 }, .{ .rows = 2048, .n = W, .k = 1 }, .{ .rows = 1, .n = W, .k = 3 } };
++    const dep = if (eight) &depth8 else &depth16;
++    if (swapped) return .{ .name = "control: inkling2 loop tf_ink2_ploop_blend with forget and gain swapped", .accum = .f32, .depth = dep, .ops = 8, .out = .bf16, .served = served[1..2] };
++    const name = if (eight) "inkling2 loop tf_ink2_ploop_blend8 (E2: blend and norm a 16-row tile, 8 warps)" else "inkling2 loop tf_ink2_ploop_blend (E2: blend and norm a 16-row tile, F g and M g by mma)";
++    return .{ .name = name, .accum = .f32, .depth = dep, .ops = 8, .out = .bf16, .served = served };
++}
++
++pub const PBlend = struct {
++    kern: *const E2.Kernels,
++    eight: bool = false,
++    swapped: bool = false,
++    shape: c.Shape = undefined,
++    h: []f32 = &.{}, // [gates][rows][W]
++    bank: []f32 = &.{}, // [rows][sources][W]
++    coef: []f32 = &.{}, // [rows][gates][4]
++    rs: []f32 = &.{}, // [rows][4]
++    gv: []u16 = &.{}, // [rows][gates][R]
++    norms: []u16 = &.{}, // [3][W]
++    w: gate.Weights = .{},
++    args: Blend = undefined,
++    nw: Norms = undefined,
++
++    pub const sums = {};
++
++    pub fn spec(self: *const PBlend) c.Spec {
++        return blendSpec(self.eight, self.swapped);
++    }
++
++    pub fn control(self: *const PBlend) ?g.Gate {
++        return if (self.swapped) .shapes else null;
++    }
++
++    pub fn free(self: *PBlend, a: std.mem.Allocator) void {
++        inline for (.{ "h", "bank", "coef", "rs", "gv", "norms" }) |f| {
++            a.free(@field(self, f));
++            @field(self, f) = &.{};
++        }
++        self.w.free(a);
++    }
++
++    /// h, bank in [-3, 3), source weights summing to 1, scales in [0.3, 1.5), g in [-2, 2); stress: mirrored g, weights
++    pub fn prepare(self: *PBlend, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
++        if (shape.rows == 0 or shape.n != W or (shape.k != 1 and shape.k != 3)) return false;
++        self.free(a);
++        self.shape = shape;
++        const rows = shape.rows;
++        const gates = shape.k;
++        self.h = try ref.f32s(a, rng, gates * rows * W, -3, 3);
++        self.bank = try ref.f32s(a, rng, rows * sources * W, -3, 3);
++        self.coef = try a.alloc(f32, rows * gates * 4);
++        for (0..rows * gates) |o| {
++            const u = rng.float(f32);
++            self.coef[o * 4 ..][0..4].* = .{ u, 1 - u, 0, 0 };
++        }
++        self.rs = try ref.f32s(a, rng, rows * 4, 0.3, 1.5);
++        self.gv = try ref.bfs(a, rng, rows * gates * R, -2, 2);
++        self.norms = try ref.bfs(a, rng, 3 * W, 0.5, 1.5);
++        try self.w.make(a, rig, rng, gates);
++        if (fill == .stress) {
++            for (0..rows * gates) |o| for (0..R / 2) |k| {
++                const v = ref.int(rng, 1, 64);
++                self.gv[o * R + k] = c.toBf16(v);
++                self.gv[o * R + R / 2 + (k + 1) % (R / 2)] = c.toBf16(-v + @as(f32, if (k == 0) 1 else 0));
++            };
++            for ([_][]u16{ self.w.forget, self.w.gain }) |ws| for (0..gates * W) |col| for (0..R / 2) |k| {
++                const x = if (k == 0) ref.int(rng, 1, 2) else ref.int(rng, 1, 64);
++                ws[col * R + k] = c.toBf16(x);
++                ws[col * R + R / 2 + (k + 1) % (R / 2)] = c.toBf16(x);
++            };
++            try self.w.upload(rig, gates);
++        }
++        if (fill == .nonfinite) {
++            ref.plant(f32, self.h, @min(gates * rows, 4), W, ref.asF32);
++            if (rows > 1) ref.plant(f32, self.bank[sources * W ..], @min(rows - 1, 3) * sources, W, ref.asF32);
++        }
++        self.args = .{ .h = try ref.input(rig, self.h), .h_gate = if (gates == 3) @intCast(rows * W) else 0, .bank = try ref.input(rig, self.bank), .coef = try ref.input(rig, self.coef), .rs = try ref.input(rig, self.rs), .g = try ref.input(rig, self.gv), .out = try rig.output(gates * rows * W * 2), .rows = @intCast(rows), .gates = @intCast(gates), .sources = sources, .eps = ref.eps };
++        for (&self.nw.w, 0..) |*p, i| p.* = try ref.input(rig, self.norms[i * W ..][0..W]);
++        return true;
++    }
++
++    pub fn run(self: *PBlend, rig: *rig_.Rig) !void {
++        var w = self.w.dev;
++        if (self.swapped) std.mem.swap([4]u64, &w.forget, &w.gain);
++        var a: cuda.Args = .{};
++        a.add(self.args);
++        a.add(w);
++        a.add(self.nw);
++        const f = if (self.eight) self.kern.blend8 else self.kern.blend;
++        try launch(f, rig.s, (self.shape.rows + 15) / 16, if (self.eight) 256 else 512, &a);
++    }
++
++    pub fn count(self: *const PBlend) usize {
++        return self.shape.k * self.shape.rows * W;
++    }
++
++    /// out = bf16(w (x rsqrtf(mean(x^2) + eps))), x = (1 - tanh(F g)) h + tanh(M g) msg, msg rebuilt from the bank.
++    pub fn solve(self: *const PBlend, a: std.mem.Allocator, s: Sums, out: []Iv) !void {
++        const rows = self.shape.rows;
++        const gates = self.shape.k;
++        const x = try a.alloc(Iv, W);
++        defer a.free(x);
++        const terms = try a.alloc(Iv, W);
++        defer a.free(terms);
++        const scratch = try a.alloc(f64, W);
++        defer a.free(scratch);
++        var tf: [R]Iv = undefined;
++        var tm: [R]Iv = undefined;
++        const dd = 2 * 4 + 1;
++        const st = ref.later(s);
++        for (0..rows) |r| for (0..gates) |gi| {
++            const gr = self.gv[(r * gates + gi) * R ..][0..R];
++            const cf = self.coef[(r * gates + gi) * 4 ..][0..sources];
++            const rr = self.rs[r * 4 ..][0..sources];
++            for (x, 0..) |*xo, col| {
++                const fw = self.w.forget[(gi * W + col) * R ..][0..R];
++                const mw = self.w.gain[(gi * W + col) * R ..][0..R];
++                for (&tf, &tm, gr, fw, mw) |*p, *q, gx, f, m| {
++                    p.* = Iv.of(ref.bf(f) * ref.bf(gx));
++                    q.* = Iv.of(ref.bf(m) * ref.bf(gx));
++                }
++                const fd = s.sum(&tf, dd, scratch[0..R]);
++                const md = s.sum(&tm, dd, scratch[0..R]);
++                var msg = Iv.of(0);
++                for (0..sources) |src| msg = msg.add(Iv.of(cf[src]).mul(Iv.of(self.bank[(r * sources + src) * W + col]).mul(Iv.of(rr[src]))));
++                const hv = Iv.of(self.h[(gi * rows + r) * W + col]);
++                xo.* = Iv.of(1).sub(ref.tanh(fd)).mul(hv).add(ref.tanh(md).mul(msg));
++            }
++            for (terms, x) |*t, v| t.* = ref.sq(v);
++            const inv = ref.rms(st.sum(terms, blendDepth(if (self.eight) 8 else 16), scratch), W, ref.eps);
++            const nw = self.norms[gi * W ..][0..W];
++            for (out[(gi * rows + r) * W ..][0..W], x, nw) |*o, v, wv| o.* = Iv.of(ref.bf(wv)).mul(v.mul(inv)).bf();
++        };
++    }
++};
+diff --git a/zig/tests/cuda/contract_inkling2_loop_gate.zig b/zig/tests/cuda/contract_inkling2_loop_gate.zig
+index 24ff06d20..09d3649b2 100644
+--- a/zig/tests/cuda/contract_inkling2_loop_gate.zig
++++ b/zig/tests/cuda/contract_inkling2_loop_gate.zig
+@@ -24,13 +24,13 @@ fn launch(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *c
+ const served = [_]c.Shape{ .{ .rows = 1, .n = W, .k = 3 }, .{ .rows = 16, .n = W, .k = 1 }, .{ .rows = 37, .n = W, .k = 3 }, .{ .rows = 128, .n = W, .k = 1 }, .{ .rows = 2048, .n = W, .k = 1 } };
+ 
+ /// Each gate's weights (down [R][2W], forget and gain [W][R]), as the launch's Gates take them.
+-const Weights = struct {
++pub const Weights = struct {
+     down: []u16 = &.{},
+     forget: []u16 = &.{},
+     gain: []u16 = &.{},
+     dev: lp.Gates = .{ .down = @splat(0), .forget = @splat(0), .gain = @splat(0) },
+ 
+-    fn free(w: *Weights, a: std.mem.Allocator) void {
++    pub fn free(w: *Weights, a: std.mem.Allocator) void {
+         inline for (.{ "down", "forget", "gain" }) |f| {
+             a.free(@field(w, f));
+             @field(w, f) = &.{};
+@@ -38,7 +38,7 @@ const Weights = struct {
+     }
+ 
+     /// Weights in [-0.25, 0.25) for `gates` gates, uploaded; the fourth place repeats the last gate.
+-    fn make(w: *Weights, a: std.mem.Allocator, rig: *rig_.Rig, rng: std.Random, gates: usize) !void {
++    pub fn make(w: *Weights, a: std.mem.Allocator, rig: *rig_.Rig, rng: std.Random, gates: usize) !void {
+         w.free(a);
+         w.down = try ref.bfs(a, rng, gates * R * P, -0.25, 0.25);
+         w.forget = try ref.bfs(a, rng, gates * W * R, -0.25, 0.25);
+@@ -46,7 +46,7 @@ const Weights = struct {
+         try w.upload(rig, gates);
+     }
+ 
+-    fn upload(w: *Weights, rig: *rig_.Rig, gates: usize) !void {
++    pub fn upload(w: *Weights, rig: *rig_.Rig, gates: usize) !void {
+         for (0..4) |i| {
+             const j = @min(i, gates - 1);
+             if (i < gates) {
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 0288224c4..f890b939e 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -32,7 +32,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "nemo_audio", "moss_image", "idol", "idol_decoder", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_pfa2", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_pfa2", "inkling2_ploop", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     if (std.mem.eql(u8, name, "contract_controls")) return if (options.controls) &controls.bytes else &.{};
+     return error.UnknownContractImage;
+-- 
+2.53.0
+

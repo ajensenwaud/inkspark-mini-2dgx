@@ -1,0 +1,382 @@
+From f437a55d003769c72e6b7df5e93c78d51f6230dc Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:53:44 +1100
+Subject: [PATCH 46/47] inkling2: a block-verified stream sets its own verify
+ width
+
+Block verification's tokens depend on how many drafts each window
+verifies. That count came from measured round times, a landing table
+shared by every request and the other streams in the round, so the same
+seeded request at temperature 1.0 gave a different reply from run to
+run. A block-verified stream now verifies the drafts its own chances
+pay for alone, calibrated by its own windows, against the fixed lone
+window costs, and it always holds its whole block; the planner fits the
+other streams around those rows.
+
+Those chances are now the head's own 16 logits, before the previous
+draft's codebook term: a width that read the drafts could bend the law.
+Engine multi also checks that stream 0's block-verified reply at 2, 4
+and 8 streams is its reply alone.
+---
+ zig/src/core/lanes/backend.zig             |  2 +
+ zig/src/core/lanes/depth.zig               |  3 +-
+ zig/src/core/lanes/shared_price.zig        |  3 +-
+ zig/src/core/lanes/windows.zig             | 17 +++++-
+ zig/src/families/inkling2/dflash_pick.zig  | 13 ++++-
+ zig/src/families/inkling2/dflash_width.zig | 68 ++++++++++++++++++++++
+ zig/src/families/inkling2/engine_multi.zig |  5 ++
+ zig/src/families/inkling2/inkling2.zig     |  2 +
+ zig/src/families/inkling2/lanes.zig        | 18 ++++++
+ zig/src/native/cuda_bound.zig              | 14 +++++
+ 10 files changed, 141 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/inkling2/dflash_width.zig
+
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 2806a0a65..7edd6f48a 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -128,6 +128,8 @@ pub const Backend = struct {
+         unspeculate: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
+         /// Each held draft's chance, or false; also marks s.draft_chances_cut at the first unmeasured chance.
+         probabilities: ?*const fn (ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool = null,
++        /// How many of `held` drafts the stream verifies when the backend fixes it (a reply that hangs on the width).
++        own_width: ?*const fn (ptr: *anyopaque, s: *Stream, held: u32) ?u32 = null,
+         /// A tree head's held drafts as host tokens and parents (gpa-owned), read where Python reads them.
+         tree: ?*const fn (ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?Held = null,
+         /// The head's best tokens and probabilities at each level it drafted for the stream (waits for the drafts).
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 5c620bdee..70426fa4f 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -23,6 +23,7 @@ pub const State = struct {
+     copy_wait: ?u64 = null,
+     copy_band: ?usize = null, // the context band its copy prices started from, where it leaves them (lanes/lone_copy.zig)
+     copy_rounds: u64 = 0, // its own timed copy rounds
++    own: bool = false, // its verify width is the backend's (Backend.own_width): its holds are never priced away
+ 
+     pub fn deinit(st: *State, gpa: Allocator) void {
+         gpa.free(st.p);
+@@ -329,7 +330,7 @@ pub const Rule = struct {
+         var deepest: i64 = 0;
+         for (whos, out, 0..) |w, d, i| {
+             if (d <= 0) continue;
+-            if (w.granted == @as(?u32, 0)) {
++            if (w.granted == @as(?u32, 0) or (w.state.* != null and w.state.*.?.own)) {
+                 probes += 1;
+                 deepest = @max(deepest, d);
+             } else {
+diff --git a/zig/src/core/lanes/shared_price.zig b/zig/src/core/lanes/shared_price.zig
+index a60cbc8a6..c7b806581 100644
+--- a/zig/src/core/lanes/shared_price.zig
++++ b/zig/src/core/lanes/shared_price.zig
+@@ -105,7 +105,8 @@ fn blend(to: *?Point, v: Point) void {
+ pub fn calibrate(e: anytype, plans: anytype) !bool {
+     if (!e.cfg.timed or !e.cfg.plain_guard or e.cfg.draft_confidence != null or
+         e.trim != null or plans.len < 2 or e.cfg.shared_costs.empty()) return false;
+-    for (plans) |p| if (p.kind == .forced or p.stream.rounds == 0) return false;
++    for (plans) |p| if (p.kind == .forced or p.stream.rounds == 0 or
++        (p.stream.depth != null and p.stream.depth.?.own)) return false; // an own width never goes plain to measure
+     const sampled = @import("windows.zig").anySampled(plans);
+     if (!try e.rule.shared_price.due(e.gpa, plans.len, sampled)) return false;
+     try e.rule.shared_price.probed(e.gpa, plans.len, sampled);
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 7d8bced68..1ea6d65da 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -279,6 +279,9 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+             fx.* = 1;
+             const rate = if (e.cfg.own_copy_rates) copiedRate(e, p.stream, p.recalled) else e.cfg.copy_rate;
+             pr.* = try alloc.chainProbabilities(a, &.{rate}, n);
++        } else if (ownWidth(e, p)) |w| {
++            fx.* = 1 + w; // its rows run as fixed: neither priced nor trimmed
++            pr.* = &.{};
+         } else {
+             fx.* = 1;
+             const chances = try planChances(e, p, n);
+@@ -301,7 +304,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     };
+     const untimed: @import("table.zig").Table = .{};
+     const explicit = e.cfg.draft_confidence != null;
+-    const live = plans.len == 1 and lone_costs.enabled(e, plans[0]);
++    const live = plans.len == 1 and lone_costs.enabled(e, plans[0]) and ownWidth(e, plans[0]) == null;
+     if (live and !plans[0].stream.prices_seeded) {
+         const s = plans[0].stream;
+         s.prices_seeded = true;
+@@ -330,6 +333,11 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+         const ms = own.get(1 + @as(i64, counts[0]));
+         try trail.event(e, &.{ f("ev", trail.str("lone-price")), f("stream", trail.str(plans[0].stream.id)), f("rows", trail.int(counts[0] + 1)), f("expected", ev.bits(expected)), f("ms", if (ms) |value| ev.bits(value) else .null), f("probe", .{ .bool = trial != null }) });
+     }
++    for (plans, counts) |p, *c| if (ownWidth(e, p)) |w| {
++        c.* = w;
++        _ = try e.rule.rates(who(p.stream));
++        p.stream.depth.?.own = true; // its holds stay whole, its width its own, every round of the request
++    };
+     for (plans, counts, probs) |*p, c, pr| {
+         if (p.kind == .head) {
+             p.stream.granted = c;
+@@ -364,6 +372,13 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     try trail.event(e, &.{ f("ev", trail.str("alloc")), f("plans", .{ .list = rows }) });
+ }
+ 
++/// A head plan's drafts when the backend fixes them (Backend.own_width), at most those it holds; null: the planner's.
++pub fn ownWidth(e: *const Engine, p: Plan) ?u32 {
++    if (p.kind != .head or p.held == 0 or p.tokens.len > 0) return null;
++    const own = e.backend.vtable.own_width orelse return null;
++    return @min(own(e.backend.ptr, p.stream, p.held) orelse return null, p.held);
++}
++
+ /// A depth probe asks one draft past the priced width: this round verifies it, so its estimate can move.
+ pub fn keepProbe(p: *const Plan, counts: []u32) void {
+     if (p.probe_rows) |rows| {
+diff --git a/zig/src/families/inkling2/dflash_pick.zig b/zig/src/families/inkling2/dflash_pick.zig
+index 6065739a2..30a6af2f7 100644
+--- a/zig/src/families/inkling2/dflash_pick.zig
++++ b/zig/src/families/inkling2/dflash_pick.zig
+@@ -85,7 +85,7 @@ pub fn walk(b: Book, i: usize, anchor: u32, p: usize, race: ?Race, out: []u32, c
+         if (race) |k| if (k.block) {
+             draw(k, p, step, sc, c, laws);
+             o.* = laws.drafts[step];
+-            chances[step] = std.mem.max(f64, &laws.probs[step]); // the row's own: verify widths stay a stopping rule
++            chances[step] = own(c, k.inv_t); // no draft in it, so a width it sets cannot bend the law
+             prev = o.*;
+             continue;
+         };
+@@ -112,6 +112,17 @@ pub fn walk(b: Book, i: usize, anchor: u32, p: usize, race: ?Race, out: []u32, c
+     }
+ }
+ 
++/// The head's own chance for a row: its best of 16 at 1 / T before the previous draft's codebook term moves them.
++fn own(c: [top]Cand, inv_t: f32) f64 {
++    const hi = capped(c[0].v);
++    if (!std.math.isFinite(hi)) return 0;
++    var z: f64 = 0;
++    for (c) |cand| if (std.math.isFinite(cand.v)) {
++        z += @exp(@as(f64, (capped(cand.v) - hi) * inv_t));
++    };
++    return 1.0 / z;
++}
++
+ /// Block verification's draft: the selector's law at 1 / T over the row's 16, drawn under the hold's own noise.
+ fn draw(k: Race, p: usize, step: usize, sc: [top]f32, c: [top]Cand, laws: *Laws) void {
+     var v: [top]f32 = undefined;
+diff --git a/zig/src/families/inkling2/dflash_width.zig b/zig/src/families/inkling2/dflash_width.zig
+new file mode 100644
+index 000000000..954c98e80
+--- /dev/null
++++ b/zig/src/families/inkling2/dflash_width.zig
+@@ -0,0 +1,68 @@
++//! A block-verified stream's verify width from its own drafts and past windows: never timings or other streams.
++const std = @import("std");
++const lanes = @import("lanes");
++const dfc = @import("dflash_chances.zig");
++
++/// One request's chances, calibrated only by the windows that request verified (fresh for every request).
++pub const Own = struct {
++    chances: dfc.Chances = .{ .on = true },
++
++    /// A verified window's `verified` drafts (their selector chances) against its `kept` rows.
++    pub fn observe(o: *Own, chances: []const f64, verified: usize, kept: usize) void {
++        o.chances.observe(true, chances, verified, kept);
++    }
++
++    /// How many of the held drafts (their selector chances) to verify: the most expected tokens a ms alone.
++    pub fn width(o: *const Own, held: []const f64, costs: []const lanes.config.Cost, pass_ms: f64) u32 {
++        var reach: [16]f64 = undefined;
++        const n = @min(held.len, reach.len);
++        if (n == 0 or !o.chances.give(true, 1, held[0..n], reach[0..n])) return 0;
++        return best(reach[0..n], costs, pass_ms);
++    }
++};
++
++/// The draft count with the most expected tokens a ms: `reach[i]` is draft i + 1's chance with its predecessors'.
++pub fn best(reach: []const f64, costs: []const lanes.config.Cost, pass_ms: f64) u32 {
++    var expected: f64 = 1;
++    var top: usize = 0;
++    var top_rate = expected / (ms(costs, 1) + pass_ms);
++    for (reach, 1..) |p, g| {
++        expected += p;
++        const rate = expected / (ms(costs, g + 1) + pass_ms);
++        if (rate > top_rate) {
++            top_rate = rate;
++            top = g;
++        }
++    }
++    return @intCast(top);
++}
++
++/// A window's cost by rows: the table's own width, else its widest entry.
++fn ms(costs: []const lanes.config.Cost, rows: usize) f64 {
++    var out: f64 = 0;
++    for (costs) |c| if (c.width <= rows) {
++        out = c.ms;
++    };
++    return out;
++}
++
++const lone = [_]lanes.config.Cost{
++    .{ .width = 1, .ms = 17.0 }, .{ .width = 2, .ms = 20.0 }, .{ .width = 3, .ms = 22.5 }, .{ .width = 4, .ms = 25.0 },
++    .{ .width = 5, .ms = 26.9 }, .{ .width = 6, .ms = 28.9 }, .{ .width = 7, .ms = 30.4 }, .{ .width = 8, .ms = 31.5 },
++};
++
++test "dflash width: sure drafts verify the block, unlikely ones none" {
++    try std.testing.expectEqual(@as(u32, 7), best(&.{ 1, 1, 1, 1, 1, 1, 1 }, &lone, 2.3));
++    try std.testing.expectEqual(@as(u32, 0), best(&.{ 0.05, 0.01, 0, 0, 0, 0, 0 }, &lone, 2.3));
++    try std.testing.expectEqual(@as(u32, 2), best(&.{ 0.9, 0.8, 0.05, 0.01, 0, 0, 0 }, &lone, 2.3));
++}
++
++test "dflash width: one request's own windows move its chances, and nothing else does" {
++    var a: Own = .{};
++    var b: Own = .{};
++    const held = [_]f64{ 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6 };
++    try std.testing.expectEqual(a.width(&held, &lone, 2.3), b.width(&held, &lone, 2.3));
++    for (0..40) |_| a.observe(&held, 7, 8); // every draft landed
++    for (0..40) |_| b.observe(&held, 7, 1); // the first missed
++    try std.testing.expect(a.width(&held, &lone, 2.3) > b.width(&held, &lone, 2.3));
++}
+diff --git a/zig/src/families/inkling2/engine_multi.zig b/zig/src/families/inkling2/engine_multi.zig
+index dfa748ca0..bd222c166 100644
+--- a/zig/src/families/inkling2/engine_multi.zig
++++ b/zig/src/families/inkling2/engine_multi.zig
+@@ -18,11 +18,16 @@ pub fn run(e: *Engine, a: std.mem.Allocator, texts: anytype, new: usize, r0: boo
+         }
+         // block verification keeps a sampled stream's law, not plain's tokens: there the eager drafts are the reference
+         const blocks = sampled and e.dflash != null and try ink.dflash_verify.on();
++        var solo: []u32 = &.{}; // block verification: stream 0's tokens alone, which every width must repeat
+         for ([_]usize{ 1, 2, 4, 8 }) |k| {
+             var want = plains;
+             if (blocks) {
+                 e.graphs.settings.on = false;
+                 want = (try drafted(e, a, texts, k, new, null, true)).toks;
++                if (k == 1) solo = want[0];
++                const alone = std.mem.eql(u32, solo[0..new], want[0][0..new]);
++                bad += @intFromBool(!alone);
++                if (r0) std.debug.print("{d} streams sampled: stream 0 == alone (blocks) {s}\n", .{ k, if (alone) "PASS" else "FAIL" });
+             }
+             e.graphs.settings.on = arm == .graphed or sampled;
+             const orc = if (arm == .oracle) &plains else null;
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index d2f113388..daa7c78e9 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -34,6 +34,7 @@ pub const dflash_hot = @import("dflash_hot.zig");
+ pub const dflash_chances = @import("dflash_chances.zig");
+ pub const dflash_bv = @import("dflash_bv.zig");
+ pub const dflash_verify = @import("dflash_verify.zig");
++pub const dflash_width = @import("dflash_width.zig");
+ pub const proj_group = @import("proj_group.zig");
+ pub const prompt_e2 = @import("prompt_e2.zig");
+ 
+@@ -74,6 +75,7 @@ test {
+     _ = dflash_chances;
+     _ = dflash_bv;
+     _ = dflash_verify;
++    _ = dflash_width;
+     _ = @import("profile.zig");
+     _ = @import("dspark_quant.zig");
+     _ = @import("proj_group.zig");
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 6cd279d53..17dfd2b2b 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -4,6 +4,9 @@ const lanes = @import("lanes");
+ const engine = @import("engine.zig");
+ const draft_kind = @import("drafts.zig");
+ const dfc = @import("dflash_chances.zig");
++const dfw = @import("dflash_width.zig");
++const verify = @import("dflash_verify.zig");
++const sampler = @import("sampler.zig");
+ const follow = @import("follow.zig");
+ const image = @import("image.zig");
+ const pictures = @import("pictures.zig");
+@@ -73,6 +76,7 @@ const Lane = struct {
+     held: [max_held]u32 = undefined, // the drafter's block for the next window
+     held_n: usize = 0,
+     offered: usize = 0, // DFlash2: drafts of the last pass the last window verified (dflash_chances)
++    own: dfw.Own = .{}, // DFlash2: this request's own chances, for a block-verified width (dflash_width)
+     pictures: bool = false, // an image prompt: never resumed from or kept in the prompt cache
+ };
+ 
+@@ -110,6 +114,7 @@ pub const Lanes = struct {
+         .draft = draftFn,
+         .held = heldFn,
+         .probabilities = probabilitiesFn,
++        .own_width = ownWidthFn,
+         .release = releaseFn,
+     };
+ 
+@@ -210,6 +215,7 @@ pub const Lanes = struct {
+         l.fill = null;
+         l.first = null;
+         l.held_n = 0;
++        l.own = .{};
+         l.pictures = s.images.len > 0;
+         errdefer _ = self.lanes.remove(s);
+         try self.x.bind(l.slot);
+@@ -380,6 +386,7 @@ pub const Lanes = struct {
+                 if (self.x.e.dflash != null and l.offered > 0) {
+                     const c = self.x.e.fslots[l.slot].chances[0..l.offered];
+                     self.chances.observe(r.stream.sampling != null, c, rows - 1, k);
++                    l.own.observe(c, rows - 1, k);
+                 }
+                 l.offered = 0;
+                 if (k < rows) keep = @intCast(k) else try self.x.keep(k);
+@@ -419,6 +426,17 @@ pub const Lanes = struct {
+         return self.chances.give(s.sampling != null, self.lanes.count(), self.x.e.fslots[l.slot].chances[0..l.held_n], out);
+     }
+ 
++    /// A block-verified stream's drafts this round, from its own chances alone (dflash_width); null: the planner's.
++    fn ownWidthFn(ptr: *anyopaque, s: *lanes.Stream, held: u32) ?u32 {
++        const self = of(ptr);
++        const e = self.x.e;
++        if (e.dflash == null or !(verify.on() catch false)) return null;
++        const l = self.lanes.getPtr(s) orelse return null;
++        const sm = e.seqs[l.slot].sampling orelse return null;
++        if (!verify.eligible(sampler.rule(sm))) return null;
++        return l.own.width(e.fslots[l.slot].chances[0..@min(held, l.held_n)], &mini_window_costs, dflash_pass_ms);
++    }
++
+     /// The drafter's block for the stream's next window, as held.
+     fn heldFn(ptr: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!void {
+         const l = of(ptr).lanes.getPtr(s) orelse return error.UnknownStream;
+diff --git a/zig/src/native/cuda_bound.zig b/zig/src/native/cuda_bound.zig
+index e258af87c..75e01211f 100644
+--- a/zig/src/native/cuda_bound.zig
++++ b/zig/src/native/cuda_bound.zig
+@@ -91,6 +91,12 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
+                 return x.inner.vtable.probabilities.?(x.inner.ptr, s, out);
+             }
+         }.f else null,
++        .own_width = if (v.own_width != null) struct {
++            fn f(p: *anyopaque, s: *lanes.Stream, held: u32) ?u32 {
++                const x = H.bind(p);
++                return x.inner.vtable.own_width.?(x.inner.ptr, s, held);
++            }
++        }.f else null,
+         .tree = if (v.tree != null) struct {
+             fn f(p: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+                 const x = H.bind(p);
+@@ -256,6 +262,12 @@ test "each forwarded entry calls the family's entry of the same name, once" {
+                 return true;
+             }
+         }.f,
++        .own_width = struct {
++            fn f(p: *anyopaque, _: *S, _: u32) ?u32 {
++                Rec.hit(p, "own_width");
++                return null;
++            }
++        }.f,
+         .tree = struct {
+             fn f(p: *anyopaque, _: *S, _: std.mem.Allocator) anyerror!?lanes.stream.Held {
+                 Rec.hit(p, "tree");
+@@ -352,6 +364,8 @@ test "each forwarded entry calls the family's entry of the same name, once" {
+     try rec.once("unspeculate");
+     _ = try w.probabilities.?(p, &s, &probs);
+     try rec.once("probabilities");
++    _ = w.own_width.?(p, &s, 0);
++    try rec.once("own_width");
+     _ = try w.tree.?(p, &s, std.testing.allocator);
+     try rec.once("tree");
+     _ = try w.alternatives.?(p, &s, &alts);
+-- 
+2.53.0
+

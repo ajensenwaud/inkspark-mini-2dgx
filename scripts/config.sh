@@ -22,7 +22,7 @@ SERVED_NAME="${SERVED_NAME:-Inkling-2-Mini}"
 TF_REPO="https://github.com/ashhart/TensorFold"
 TF_TAG="v1.3.3"
 TF_COMMIT="${TF_COMMIT:-2071d0a219eda1df1e75874193444060ad5b8e70}"   # v1.3.3 (tag object; commit 1e4a32cb5)
-ZIG_TREE="7a50099782d84137aa7eca890740834b1377e74e"   # v1.3.3 + patches-zig/ (git tree hash; prepare.sh checks it)
+ZIG_TREE="0242f8611dbf745d59914f9203bbb35521f54786"   # v1.3.3 + patches-zig/ (git tree hash; prepare.sh checks it)
 TF_DIR="${TF_DIR:-$HOME/inkspark-mini/tensorfold}"   # the patched tree and its build (zig-out/), same path on both nodes
 EXL3_REPO="https://github.com/turboderp-org/exllamav3"
 EXL3_TAG="v1.6.6"                             # the compiled image on both nodes; the architecture is a Python overlay
@@ -40,7 +40,13 @@ case "$SHAPE" in
   long)   PARALLEL="${PARALLEL:-1}"; CONTEXT="${CONTEXT:-1048576}" ;;
   agents) PARALLEL="${PARALLEL:-8}"; CONTEXT="${CONTEXT:-131072}" ;;
 esac
-DRAFTER="${DRAFTER:-1}"                       # 1: the checkpoint's DSpark drafter
+DRAFTER="${DRAFTER:-dflash2}"                 # dflash2: incoai/Inkling-2-Mini-DFlash2; dspark: the checkpoint's head; 0: none
+[[ "$DRAFTER" == 1 ]] && DRAFTER=dflash2      # 1: the default drafter (older tools pass it)
+DFLASH2_REPO="incoai/Inkling-2-Mini-DFlash2"   # Apache-2.0, fetched by scripts/fetch_dflash2.sh
+DFLASH2_REV="4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+DFLASH2_SHA256="217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee"   # model.safetensors
+DFLASH2_DIR="${DFLASH2_DIR:-$MODELS_ROOT/dflash2}"   # the same path on both nodes
+DFLASH2_BV="${DFLASH2_BV:-1}"   # 1: block verification for sampled drafts (the law kept, a seed still fixes the reply); 0: keyed race
 VISION="${VISION:-1}"                         # 1: images (the vision tower on the head); 0: text only
 DRAFT_WEIGHTS="${DRAFT_WEIGHTS:-nvfp4}"        # the drafter's projections: nvfp4 (quantised at load) or bf16
 KV="${KV:-fp8}"                               # the global layers' KV cache: fp8 or bf16
@@ -48,6 +54,7 @@ PLAIN_STREAMS="${PLAIN_STREAMS:-}"            # shared rounds this wide decode w
 RESERVE_GIB="${RESERVE_GIB:-3}"               # memory each rank leaves free
 MIN_FREE_GIB="${MIN_FREE_GIB:-60}"            # start.sh refuses a node with less memory available than this
 GPU_LOCK="${GPU_LOCK:-inkspark-mini/gpu.lock}"   # under $HOME on each node
+RANK_SECRET="${RANK_SECRET:-}"                # a key file at the same path on both nodes; builds from main need one
 
 # --- fabric (the direct link between the Sparks) ---------------------------------------------------------------------
 NCCL_IFNAME="${NCCL_IFNAME:-enp1s0f0np0}"

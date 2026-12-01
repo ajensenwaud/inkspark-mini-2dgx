@@ -17,6 +17,8 @@ tags:
 [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B mixture of experts,
 3.4B active, a looped middle) quantised to EXL3 from its NVFP4/MXFP8 release, made to run across two NVIDIA DGX Sparks
 (GB10) with tensor parallelism at the model's full 1M-token context, with its vision tower and its DSpark drafter.
+InkSpark-Mini drafts with Inco AI's [DFlash2 drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) by default,
+fetched on its own; the bundled DSpark drafter stays selectable.
 The project that serves it: [ajensenwaud/inkspark-mini-2dgx](https://github.com/ajensenwaud/inkspark-mini-2dgx).
 
 | | |
@@ -53,12 +55,12 @@ the KL table above.
 
 | | |
 |---|---|
-| One stream, short prompt, greedy (chat / code / agent) | 73 / 95 / 78 tok/s with the drafter |
-| One stream at temperature 1.0 (chat / code / agent) | 70 / 83 / 80 tok/s |
-| Two streams at once, greedy | 111 tok/s in total with the drafter |
-| Eight streams at once (8 x 128K windows) | 242 tok/s in total |
-| Decode at 128K / 512K / 1M context | 59.0 / 25.1 / 16.7 tok/s |
-| Reading a cold prompt, 120K / 950K tokens | 1,646 tok/s (73 s) / 981 tok/s (16 min) |
+| One stream, short prompt, greedy (chat / code / agent) | 95 / 128 / 106 tok/s with the DFlash2 drafter |
+| One stream at temperature 1.0 (chat / code / agent) | 82 / 120 / 101 tok/s |
+| Two streams at once, greedy | 152 tok/s in total with the drafter |
+| Eight streams at once (8 x 128K windows), greedy | 262 tok/s in total |
+| Decode at 128K / 512K context | 59.2 / 49.9 tok/s |
+| Reading a cold prompt, 130K / 522K tokens | 2,397 tok/s (54 s) / 1,763 tok/s (4.9 min) |
 
 Follow-up turns resume from the prompt cache in seconds. Performance varies for cold long prompts.
 
@@ -70,7 +72,7 @@ load it yet. The model reasons before it answers even at the lowest effort, so g
 
 ## Acknowledgements
 
-Thinking Machines for the model, its vision tower and the DSpark drafter; turboderp for exllamav3, which made this
+Thinking Machines for the model, its vision tower and the DSpark drafter; Inco AI for the DFlash2 drafter; turboderp for exllamav3, which made this
 pack; Ash Hart for TensorFold, the engine it was evaluated on. Evaluation data: GSM8K (MIT), MMLU-Pro (MIT),
 Global-MMLU-Lite (Apache-2.0).
 

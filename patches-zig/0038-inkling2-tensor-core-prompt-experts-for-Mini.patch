@@ -1,0 +1,633 @@
+From 0335f80bd25f90f126eaf06e8cf68bc25292aab4 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:45:09 +1100
+Subject: [PATCH 38/42] inkling2: tensor-core prompt experts for Mini
+
+Prompt calls of at least TF_INKLING2_PROMPT_EXPERTS rows (default 256, 0 off)
+run Mini's routed experts on mma. Each program decodes an expert's EXL3 tiles
+from shared memory once and runs them over up to 64 member rows, so experts
+stay EXL3 and no scratch is added. At TP=2 a 2,048-row chunk runs 24 % faster
+at 8K and 10 % faster at 1M. ptiming takes its chunk from
+TF_INKLING2_PTIMING_ROWS.
+---
+ zig/build/cuda_kernels.zig                   |   3 +
+ zig/kernels/cuda/inkling2/prompt_experts.cu  | 299 +++++++++++++++++++
+ zig/src/cuda/kernels.zig                     |   1 +
+ zig/src/families/inkling2/engine_prefill.zig |  16 +-
+ zig/src/families/inkling2/exl3.zig           |   7 +
+ zig/src/families/inkling2/experts.zig        |  75 ++++-
+ zig/src/families/inkling2/forward.zig        |   2 +-
+ zig/src/platform/environment.zig             |   2 +
+ zig/src/platform/environment_test.zig        |   2 +
+ 9 files changed, 394 insertions(+), 13 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/prompt_experts.cu
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 5e32f9847..64e024917 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -51,6 +51,8 @@ const torch_ops = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false" };
+ 
+ /// IEEE division and square root, no contraction or flush: host glue references match bit for bit.
+ const glue = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" };
++/// glue's, with constexpr helpers callable from device code.
++const glue_cx = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true", "--expt-relaxed-constexpr" };
+ 
+ pub const kernels = [_]Kernel{
+     .{ .name = "qwen4_projection", .flags = glue },
+@@ -167,6 +169,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "inkling2_ops", .src = "inkling2/ops", .flags = glue }, // ours: Inkling 2's residual mix, convs, router, SwiGLU
+     .{ .name = "inkling2_rows", .src = "inkling2/rows", .flags = glue }, // ours: Inkling 2's router row dots on prompt rows
+     .{ .name = "inkling2_experts", .src = "inkling2/experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // ours: Inkling 2's grouped experts
++    .{ .name = "inkling2_pexperts", .src = "inkling2/prompt_experts", .flags = glue_cx }, // ours: Inkling 2's tensor-core prompt experts
+     .{ .name = "inkling2_dspark", .src = "inkling2/dspark", .flags = glue }, // ours: Inkling 2's DSpark drafter glue
+     .{ .name = "inkling2_vision", .src = "inkling2/vision", .flags = glue }, // ours: Inkling 2's vision tower glue and attention
+     .{ .name = "inkling2_loop", .src = "inkling2/loop", .flags = glue }, // ours: Inkling 2 Mini's loop messages and gates
+diff --git a/zig/kernels/cuda/inkling2/prompt_experts.cu b/zig/kernels/cuda/inkling2/prompt_experts.cu
+new file mode 100644
+index 000000000..b5687184d
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/prompt_experts.cu
+@@ -0,0 +1,299 @@
++// Inkling 2's prompt experts on tensor cores, after exl3_prompt.cuh (@BobClawblaw #976) and MiaAI-Lab's 0004/0009.
++#include <cstdint>
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++
++#include "common/cp_async.cuh"
++#include "common/qmm_frag.cuh"
++#include "exl3_decode.cuh"
++
++namespace ink2p {
++using namespace tf_exl3;
++
++#ifndef INK2P_PM
++#define INK2P_PM 64
++#endif
++constexpr int PM = INK2P_PM;      // members an item
++constexpr int NW = PM / 8, NT = NW * 32;
++constexpr int WT = 16 / NW;       // 16-column weight tiles a warp (16 a program)
++constexpr int NB = PM / 8;        // n8 member blocks
++constexpr int HM = PM / 2;        // members an epilogue pass
++constexpr int GU_ES = 128 + 4;    // gate/up epilogue sums' row stride (floats)
++constexpr int DN_ES = 256 + 4;    // down's
++
++// Both projections' arguments; gate/up reads x0/x1 (tf_exl3_experts_rot_in's rows), tp0/tp1, svh0/svh1 and suh_d.
++struct Args {
++    const half* x0;          // fp16 [P, K]: rotated gate inputs, or the down inputs
++    const half* x1;          // fp16 [P, K]: rotated up inputs
++    const long long* tp0;    // int64 [E]: one trellis pointer an expert
++    const long long* tp1;
++    const int* uids;         // int32 [nexp_max]: distinct routed experts in id order
++    const int* items;        // int32 [3 * items]: (u, first member, count <= PM)
++    const int* nitems;       // int32 [1]
++    const int* members;      // int32 [nexp_max, maxm]: row * 32 + slot
++    const half* svh0;        // fp16 [E, N]: gate's (or down's) output scales
++    const half* svh1;        // fp16 [E, N]: up's
++    const half* suh_d;       // fp16 [E, N]: down's input scales (gate/up)
++    half* xd;                // fp16 [P, N]: gate/up's output, rotated for down
++    float* y;                // fp32 [P, N]: down's output a pair, after its rotation and scales
++    int k, n, maxm, slots;
++    float gate_cap, up_cap;
++};
++
++template <int K2, int BK>
++struct Stage {
++    static constexpr int KT = BK / 16, XS = BK + 8, TW = tile_words<K2>();
++    template <int XR>
++    static constexpr int halves() { return XR * XS + 16 * KT * TW * 2; }
++};
++
++// Which (matrix, weight tile) warp tile q (0..15) of column block cb is: MATS 2 is 8 gate then 8 up tiles.
++template <int MATS>
++__device__ __forceinline__ void tile_of(int q, int cb, int& mat, int& nt) {
++    mat = MATS == 2 ? q >> 3 : 0;
++    nt = MATS == 2 ? cb * 8 + (q & 7) : cb * 16 + q;
++}
++
++// acc[i][nb] = warp tile i over members nb * 8 .. + 7, whole K; XR member rows a stage (PM a matrix).
++template <int CB, int K2, int MATS, int BK, int ST>
++__device__ __forceinline__ void mainloop(const Args& a, const half* X0, const half* X1, const uint32_t* T0,
++                                         const uint32_t* T1, const int* rows_sh, int cnt, int cb, half* stage,
++                                         float (&acc)[WT][NB][4]) {
++    using S = Stage<K2, BK>;
++    constexpr int XR = MATS * PM, SH = S::template halves<XR>(), TW = S::TW, PIECES = TW / 4, KT = S::KT;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    int mat, nt0;
++    tile_of<MATS>(warp * WT, cb, mat, nt0);
++    const int K = a.k, ntiles = a.n >> 4, steps = K / BK;
++    const int nblk = (cnt + 15) >> 4;
++#pragma unroll
++    for (int i = 0; i < WT; ++i)
++#pragma unroll
++        for (int j = 0; j < NB; ++j)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
++    auto load = [&](int step) {
++        half* dst = stage + (size_t)(step % ST) * SH;
++        const int k0 = step * BK;
++        for (int idx = threadIdx.x; idx < XR * (BK / 8); idx += NT) {
++            const int m = idx / (PM * (BK / 8)), rem = idx % (PM * (BK / 8)), i = rem / (BK / 8), j = rem % (BK / 8);
++            if (i >= nblk * 16) continue;  // a 16-member block without members is never read
++            const int r = rows_sh[i];
++            const half* src = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : r) * K + k0 + j * 8;
++            tf_common::cp16z(dst + ((size_t)m * PM + i) * S::XS + j * 8, src, r >= 0);
++        }
++        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * S::XS);
++        for (int idx = threadIdx.x; idx < 16 * KT * PIECES; idx += NT) {
++            const int q = idx / (KT * PIECES), kk = (idx / PIECES) % KT, part = idx % PIECES;
++            int wm, nt;
++            tile_of<MATS>(q, cb, wm, nt);
++            const uint32_t* src = (wm ? T1 : T0) + (((size_t)step * KT + kk) * ntiles + nt) * TW + part * 4;
++            tf_common::cp16z(wdst + ((size_t)q * KT + kk) * TW + part * 4, src, true);
++        }
++    };
++#pragma unroll
++    for (int c = 0; c < ST - 1; ++c) {
++        if (c < steps) load(c);
++        tf_common::cp_commit();
++    }
++    for (int c = 0; c < steps; ++c) {
++        tf_common::cp_wait<ST - 2>();
++        __syncthreads();
++        if (c + ST - 1 < steps) load(c + ST - 1);
++        tf_common::cp_commit();
++        const half* base = stage + (size_t)(c % ST) * SH;
++        const half* xs = base + (size_t)(MATS == 2 ? mat : 0) * PM * S::XS;
++        const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * S::XS);
++#pragma unroll
++        for (int kk = 0; kk < KT; ++kk) {
++            uint32_t av[WT][4];
++#pragma unroll
++            for (int i = 0; i < WT; ++i) {
++                const uint32_t* tile = ws + ((size_t)(warp * WT + i) * KT + kk) * TW;
++                uint32_t w[lane_words<K2>()], b0[2], b1[2];
++                load_lane_words<K2>(tile, lane, w);
++                decode_lane<K2, CB>(w, lane, b0, b1);
++                av[i][0] = b0[0];
++                av[i][1] = b1[0];
++                av[i][2] = b0[1];
++                av[i][3] = b1[1];
++            }
++#pragma unroll
++            for (int jb = 0; jb < PM / 16; ++jb) {
++                if (jb < nblk) {
++                    uint32_t r[4];
++                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                    qmm_frag::ldmatrix4(r, xs + (size_t)row * S::XS + kk * 16 + ((lane >> 3) & 1) * 8);
++                    const uint32_t bl[2] = {r[0], r[1]}, bh[2] = {r[2], r[3]};
++#pragma unroll
++                    for (int i = 0; i < WT; ++i) {
++                        mma16816(acc[i][2 * jb], av[i], bl);
++                        mma16816(acc[i][2 * jb + 1], av[i], bh);
++                    }
++                }
++            }
++        }
++    }
++    tf_common::cp_wait<0>();
++    __syncthreads();  // the stages become the epilogue's sums
++}
++
++// acc (members HM * hf .. + HM - 1) -> E[member - HM * hf][col], row stride ES; col0: the warp's first column.
++__device__ __forceinline__ void spill(float* E, int ES, int col0, const float (&acc)[WT][NB][4], int hf) {
++    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++#pragma unroll
++    for (int i = 0; i < WT; ++i)
++#pragma unroll
++        for (int q = 0; q < HM / 8; ++q) {
++            const int nb = hf * (HM / 8) + q;
++            const int m = q * 8 + 2 * t, col = col0 + i * 16 + g;
++            E[(size_t)m * ES + col] = acc[i][nb][0];
++            E[(size_t)(m + 1) * ES + col] = acc[i][nb][1];
++            E[(size_t)m * ES + col + 8] = acc[i][nb][2];
++            E[(size_t)(m + 1) * ES + col + 8] = acc[i][nb][3];
++        }
++}
++
++// The item's expert, members and trellis pointers; false when the program has nothing to do.
++__device__ __forceinline__ bool item_of(const Args& a, int* rows_sh, int& e, int& cnt) {
++    const int item = blockIdx.y;
++    if (item >= a.nitems[0]) return false;
++    const int u = a.items[3 * item], first = a.items[3 * item + 1];
++    cnt = a.items[3 * item + 2];
++    e = a.uids[u];
++    if (threadIdx.x < PM) {
++        const int code = (int)threadIdx.x < cnt ? a.members[(size_t)u * a.maxm + first + threadIdx.x] : -1;
++        rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * a.slots + (code & 31) : -1;
++    }
++    __syncthreads();
++    return true;
++}
++
++// Program (128-column block of the width, item): gate and up over all of K, then tf_ink2_gateup's epilogue.
++template <int CB, int K2, int BK, int ST>
++__device__ __forceinline__ void gateup(const Args& a, unsigned char* smem) {
++    __shared__ int rows_sh[PM];
++    int e, cnt;
++    if (!item_of(a, rows_sh, e, cnt)) return;
++    const int cb = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[WT][NB][4];
++    const uint32_t* T0 = reinterpret_cast<const uint32_t*>(a.tp0[e]);
++    const uint32_t* T1 = reinterpret_cast<const uint32_t*>(a.tp1[e]);
++    mainloop<CB, K2, 2, BK, ST>(a, a.x0, a.x1, T0, T1, rows_sh, cnt, cb, reinterpret_cast<half*>(smem), acc);
++    float* E = reinterpret_cast<float*>(smem);
++    int mat, nt;
++    tile_of<2>(warp * WT, cb, mat, nt);
++    const int col0 = (nt - cb * 8) * 16;
++    const int n = cb * 128 + 4 * lane;
++    for (int hf = 0; hf < 2 && hf * HM < cnt; ++hf) {
++        if (hf) __syncthreads();  // the first half's rows are read
++        spill(E + (size_t)mat * HM * GU_ES, GU_ES, col0, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < HM && hf * HM + i < cnt; i += NW) {
++            const int p = rows_sh[hf * HM + i];
++            float gv[4], uv[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                gv[j] = E[(size_t)i * GU_ES + 4 * lane + j];
++                uv[j] = E[(size_t)(HM + i) * GU_ES + 4 * lane + j];
++            }
++            fwht128(gv, lane);
++            fwht128(uv, lane);
++            float v[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float g = gv[j] * HAD_SCALE * __half2float(a.svh0[(size_t)e * a.n + n + j]);
++                const float u = uv[j] * HAD_SCALE * __half2float(a.svh1[(size_t)e * a.n + n + j]);
++                const float act = a.gate_cap * tanhf(g / a.gate_cap) * (1.f / (1.f + expf(-g))) * a.up_cap *
++                                  tanhf(u / a.up_cap);
++                v[j] = act * __half2float(a.suh_d[(size_t)e * a.n + n + j]);
++            }
++            fwht128(v, lane);
++            half* o = a.xd + (size_t)p * a.n + n;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
++        }
++    }
++}
++
++// Program (256-column block of the model width, item): down over all of K, rotated and scaled into y a pair.
++template <int CB, int K2, int BK, int ST>
++__device__ __forceinline__ void down(const Args& a, unsigned char* smem) {
++    __shared__ int rows_sh[PM];
++    int e, cnt;
++    if (!item_of(a, rows_sh, e, cnt)) return;
++    const int cb = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[WT][NB][4];
++    const uint32_t* T0 = reinterpret_cast<const uint32_t*>(a.tp0[e]);
++    mainloop<CB, K2, 1, BK, ST>(a, a.x0, a.x0, T0, T0, rows_sh, cnt, cb, reinterpret_cast<half*>(smem), acc);
++    float* E = reinterpret_cast<float*>(smem);
++    for (int hf = 0; hf < 2 && hf * HM < cnt; ++hf) {
++        if (hf) __syncthreads();
++        spill(E, DN_ES, warp * WT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < HM && hf * HM + i < cnt; i += NW) {
++            const int p = rows_sh[hf * HM + i];
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int n = cb * 256 + blk * 128 + 4 * lane;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = E[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                fwht128(v, lane);
++                float* o = a.y + (size_t)p * a.n + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(a.svh0[(size_t)e * a.n + n + j]);
++            }
++        }
++    }
++}
++
++// Down's shared memory: its stages, or the epilogue's sums.
++template <int K2, int BK, int ST>
++__host__ __device__ constexpr int down_smem() {
++    const int st = ST * Stage<K2, BK>::template halves<PM>() * 2, ep = HM * DN_ES * 4;
++    return st > ep ? st : ep;
++}
++
++// Gate/up's: its stages (both matrices' member rows), or the epilogue's sums.
++template <int K2, int BK, int ST>
++__host__ __device__ constexpr int gateup_smem() {
++    const int st = ST * Stage<K2, BK>::template halves<2 * PM>() * 2, ep = 2 * HM * GU_ES * 4;
++    return st > ep ? st : ep;
++}
++
++constexpr int BK = 32, ST = 3;  // K a stage, stages in flight
++
++}  // namespace ink2p
++
++// out[r] = sum over slots of wts * y (tf_exl3_down_combine's order); program (row, 128-column block), 32 threads.
++extern "C" __global__ void tf_ink2p_combine(const float* __restrict__ y, const float* __restrict__ wts,
++                                            float* __restrict__ out, int d, int slots) {
++    const int r = blockIdx.x, n = blockIdx.y * 128 + 4 * threadIdx.x;
++    float acc[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int q = 0; q < slots; ++q) {
++        const float w = wts[r * slots + q];
++        const float4 u = *reinterpret_cast<const float4*>(y + ((size_t)r * slots + q) * d + n);
++        acc[0] = fmaf(w, u.x, acc[0]);
++        acc[1] = fmaf(w, u.y, acc[1]);
++        acc[2] = fmaf(w, u.z, acc[2]);
++        acc[3] = fmaf(w, u.w, acc[3]);
++    }
++    *reinterpret_cast<float4*>(out + (size_t)r * d + n) = make_float4(acc[0], acc[1], acc[2], acc[3]);
++}
++
++// 64 members: both projections fit static shared memory (< 48 KiB) at two programs an SM; 128: dynamic, one.
++#if INK2P_PM > 64
++#define INK2P_SMEM(f) extern __shared__ __align__(16) unsigned char smem[]
++#else
++#define INK2P_SMEM(f) __shared__ __align__(16) unsigned char smem[ink2p::f<8, ink2p::BK, ink2p::ST>()]
++#endif
++extern "C" __global__ void __launch_bounds__(ink2p::NT, 128 / ink2p::PM) tf_ink2p_gateup(const ink2p::Args a) {
++    INK2P_SMEM(gateup_smem);
++    ink2p::gateup<tf_exl3::CB_MUL1, 8, ink2p::BK, ink2p::ST>(a, smem);
++}
++
++extern "C" __global__ void __launch_bounds__(ink2p::NT, 128 / ink2p::PM) tf_ink2p_down(const ink2p::Args a) {
++    INK2P_SMEM(down_smem);
++    ink2p::down<tf_exl3::CB_MUL1, 8, ink2p::BK, ink2p::ST>(a, smem);
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 6ba65f4a7..5973819c9 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -117,6 +117,7 @@ pub const inkling2_pattn: []const u8 = if (available) &Blob("fatbin_inkling2_pat
+ pub const inkling2_ops: []const u8 = if (available) &Blob("fatbin_inkling2_ops").bytes else &.{};
+ pub const inkling2_rows: []const u8 = if (available) &Blob("fatbin_inkling2_rows").bytes else &.{};
+ pub const inkling2_experts: []const u8 = if (available) &Blob("fatbin_inkling2_experts").bytes else &.{};
++pub const inkling2_pexperts: []const u8 = if (available) &Blob("fatbin_inkling2_pexperts").bytes else &.{};
+ pub const inkling2_dspark: []const u8 = if (available) &Blob("fatbin_inkling2_dspark").bytes else &.{};
+ pub const inkling2_vision: []const u8 = if (available) &Blob("fatbin_inkling2_vision").bytes else &.{};
+ pub const inkling2_loop: []const u8 = if (available) &Blob("fatbin_inkling2_loop").bytes else &.{};
+diff --git a/zig/src/families/inkling2/engine_prefill.zig b/zig/src/families/inkling2/engine_prefill.zig
+index bd4bc5ad0..4b4bd141e 100644
+--- a/zig/src/families/inkling2/engine_prefill.zig
++++ b/zig/src/families/inkling2/engine_prefill.zig
+@@ -7,13 +7,16 @@ const Engine = ink.engine.Engine;
+ /// Each depth (a multiple of prompt_rows): a warm chunk, then `reps` timed; rank 0 prints the median.
+ pub fn run(e: *Engine, a: std.mem.Allocator, io: std.Io, texts: anytype, spec: []const u8, reps: usize, r0: bool) !u8 {
+     if (texts.len == 0) return error.NoTexts;
+-    const rows = ink.engine.prompt_rows;
++    const env = @import("sys").environment;
++    comptime env.registered("TF_INKLING2_PTIMING_ROWS");
++    const rows: usize = @intCast(try env.read(u64, "TF_INKLING2_PTIMING_ROWS", ink.engine.prompt_rows));
++    const whole = rows == ink.engine.prompt_rows; // a shorter chunk ends the prompt: its draw is timed with it
+     const src = texts[0].ids;
+     var it = std.mem.tokenizeAny(u8, spec, ",_\\");
+     while (it.next()) |word| {
+         const depth = try std.fmt.parseInt(usize, word, 10);
+-        if (depth % rows != 0) return error.DepthNotChunked;
+-        const ids = try a.alloc(u32, depth + rows + 1); // one id past the chunk: no draw, the head on the last row
++        if (depth % ink.engine.prompt_rows != 0) return error.DepthNotChunked;
++        const ids = try a.alloc(u32, depth + rows + @intFromBool(whole)); // one id past a whole chunk: no draw
+         for (ids, 0..) |*x, i| x.* = src[i % src.len];
+         const ms = try a.alloc(f64, reps);
+         for (0..reps + 1) |rep| {
+@@ -22,17 +25,18 @@ pub fn run(e: *Engine, a: std.mem.Allocator, io: std.Io, texts: anytype, spec: [
+             e.st.?.pos[0] = depth;
+             try e.stream.synchronize();
+             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-            if (try e.prefillChunk(ids, depth) != null) return error.ChunkEnded;
++            if (try e.prefillChunk(ids, depth) != null and whole) return error.ChunkEnded;
+             try e.stream.synchronize();
+             const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
+             if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+         }
+         const nv = e.w.share.vocab.len();
+         const row = try a.alloc(u8, nv * 4);
+-        try e.bp.logits.download(lastRow(e, depth) * nv * 4, row); // the last call's last row (the call split by depth)
++        const last = if (whole) lastRow(e, depth) else rows - 1; // the last call's last row (the call split by depth)
++        try e.bp.logits.download(last * nv * 4, row);
+         std.debug.print("rank {d} depth {d}: last-row logits hash {x:0>16}\n", .{ e.w.share.rank, depth, std.hash.Wyhash.hash(0, row) });
+         std.mem.sort(f64, ms, {}, std.sort.asc(f64));
+-        if (r0) std.debug.print("prompt chunk of {d} rows at depth {d}: {d:.1} ms median of {d} ({d:.0} tok/s), min {d:.1}\n", .{ rows, depth, ms[reps / 2], reps, @as(f64, rows) * 1e3 / ms[reps / 2], ms[0] });
++        if (r0) std.debug.print("prompt chunk of {d} rows at depth {d}: {d:.1} ms median of {d} ({d:.0} tok/s), min {d:.1}\n", .{ rows, depth, ms[reps / 2], reps, @as(f64, @floatFromInt(rows)) * 1e3 / ms[reps / 2], ms[0] });
+     }
+     return real(e, a, src, r0);
+ }
+diff --git a/zig/src/families/inkling2/exl3.zig b/zig/src/families/inkling2/exl3.zig
+index 58e928ff3..2b4efa70b 100644
+--- a/zig/src/families/inkling2/exl3.zig
++++ b/zig/src/families/inkling2/exl3.zig
+@@ -128,6 +128,7 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
+     var suh: [3]u64 = undefined;
+     var svh: [3]u64 = undefined;
+     var base_buf: [160]u8 = undefined;
++    var uniform: [3]u32 = .{ 0, 0, 0 }; // one half-bit width for every expert's matrix, else 0
+     for (mods, 0..) |mod, m| {
+         const down = m == 2;
+         const n = if (down) d else inter;
+@@ -149,6 +150,10 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
+             widths[e] = @intCast(g.halves);
+             _ = try cut(gpa, g, n, k, if (down) .{ .rows = span } else .{ .cols = span }, &tr, &su, &sv);
+         }
++        uniform[m] = @intCast(widths[0]);
++        for (widths) |x| if (x != widths[0]) {
++            uniform[m] = 0;
++        };
+         const words = try sink.put(sink.ctx, tr.items);
+         const table = try gpa.alloc(u64, count);
+         defer gpa.free(table);
+@@ -176,6 +181,8 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
+         .dims = d,
+         .width = span.len(),
+         .codebook = .mul1,
++        .uniform_k2_gu = if (uniform[0] == uniform[1]) uniform[0] else 0,
++        .uniform_k2_d = uniform[2],
+     };
+ }
+ 
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 2d0d017d9..286794844 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -12,6 +12,10 @@ pub const Caps = struct { gate: f32, up: f32 };
+ pub const listed_from = 17;
+ /// Calls of at least this many rows take the prompt kernel (32 members by 64 columns a block).
+ pub const wide_from = 512;
++/// Calls of at least this many rows take the tensor-core prompt kernels (prompt_experts.cu) when the layer has them.
++pub const prompt_from = 256;
++/// Members a tensor-core prompt item holds.
++const prompt_per = 64;
+ 
+ /// main's experts module beside the family's grouped projections.
+ pub const Kernels = struct {
+@@ -20,27 +24,49 @@ pub const Kernels = struct {
+     group: cuda.Function,
+     rows: cuda.Function,
+     wide: cuda.Function,
++    pmod: cuda.Module,
++    p_gateup: cuda.Function,
++    p_down: cuda.Function,
++    p_combine: cuda.Function,
++    prompt_from: usize, // TF_INKLING2_PROMPT_EXPERTS: the tensor-core path's least rows, 0 off
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
++        const env = @import("sys").environment;
++        comptime env.registered("TF_INKLING2_PROMPT_EXPERTS");
++        const from: usize = @intCast(try env.read(u64, "TF_INKLING2_PROMPT_EXPERTS", prompt_from));
+         var main = try ex.Experts.load(d);
+         errdefer main.unload();
+         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_experts);
+         errdefer mod.unload();
++        var pmod = try cuda.Module.load(d, cuda.kernels.inkling2_pexperts);
++        errdefer pmod.unload();
+         return .{
+             .main = main,
+             .mod = mod,
+             .group = try mod.function("tf_ink2x_group"),
+             .rows = try mod.function("tf_ink2x_rows"),
+             .wide = try mod.function("tf_ink2x_wide"),
++            .pmod = pmod,
++            .p_gateup = try pmod.function("tf_ink2p_gateup"),
++            .p_down = try pmod.function("tf_ink2p_down"),
++            .p_combine = try pmod.function("tf_ink2p_combine"),
++            .prompt_from = from,
+         };
+     }
+ 
+     pub fn unload(k: *Kernels) void {
++        k.pmod.unload();
+         k.mod.unload();
+         k.main.unload();
+     }
+ };
+ 
++/// Whether a layer's experts fit the tensor-core prompt kernels: mul1, 4 bits in every matrix, whole column blocks.
++pub fn promptFits(l: ex.Layer) bool {
++    return l.codebook == .mul1 and l.uniform_k2_gu == 8 and l.uniform_k2_d == 8 and l.gu_stride == 0 and
++        l.width % 128 == 0 and l.dims % 256 == 0;
++}
++
+ fn i32d(v: usize) i32 {
+     return @intCast(v);
+ }
+@@ -65,8 +91,8 @@ fn itemsAt(l: ex.Layer, sc: ex.Scratch) u64 {
+     return sc.members + align256(@min(sc.rows * sc.slots, l.experts) * sc.rows * 4);
+ }
+ 
+-/// exl3_experts.Experts.run's launches in its order: the family's grouped projections, ops.cu's tf_ink2_gateup.
+-pub fn run(e: *const Kernels, k: *const ops.Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
++/// Experts.run's launches in its order (grouped projections, tf_ink2_gateup); `mini` opens the tensor-core path.
++pub fn run(e: *const Kernels, k: *const ops.Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, mini: bool) !void {
+     const d = l.dims;
+     const w = l.width;
+     const slots = sc.slots;
+@@ -77,9 +103,10 @@ pub fn run(e: *const Kernels, k: *const ops.Kernels, s: cuda.Stream, l: ex.Layer
+     const p = rows * slots;
+     const maxu = @min(p, l.experts);
+ 
++    const tc = mini and e.prompt_from > 0 and rows >= e.prompt_from and promptFits(l) and x_dtype == .bf16;
+     const listed = rows >= listed_from;
+     const wide = rows >= wide_from;
+-    const per: usize = if (wide) 32 else 16;
++    const per: usize = if (tc) prompt_per else if (wide) 32 else 16;
+     const at = itemsAt(l, sc);
+     var a: cuda.Args = .{};
+     for ([_]u64{ pick, sc.ids, sc.count, sc.members, at + 256, at }) |v| a.add(v);
+@@ -89,9 +116,6 @@ pub fn run(e: *const Kernels, k: *const ops.Kernels, s: cuda.Stream, l: ex.Layer
+     const items: u64 = if (listed) at + 256 else 0;
+     const count: u64 = if (listed) at else sc.count;
+     const gy: u32 = @intCast(if (listed) (p + per - 1) / per + maxu else maxu);
+-    const f = if (wide) e.wide else e.rows;
+-    const cols: usize = if (wide) 64 else 128;
+-
+     var r: cuda.Args = .{};
+     r.add(x);
+     r.add(i32d(x_stride));
+@@ -100,6 +124,9 @@ pub fn run(e: *const Kernels, k: *const ops.Kernels, s: cuda.Stream, l: ex.Layer
+     for ([_]usize{ d, slots, l.experts }) |v| r.add(i32d(v));
+     const rot: cuda.Dim3 = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 };
+     try cuda.launch.launch(e.main.rot_in, .{ .grid = rot, .block = .{ .x = 32 } }, s, &r);
++    if (tc) return prompt(e, s, l, caps, wts, rows, out, sc, items, count, gy);
++    const f = if (wide) e.wide else e.rows;
++    const cols: usize = if (wide) 64 else 128;
+ 
+     var g: cuda.Args = .{};
+     for ([_]u64{ sc.xg, sc.xu, l.gate, l.up, l.gate_k2, l.up_k2, sc.ids }) |v| g.add(v);
+@@ -124,6 +151,42 @@ pub fn run(e: *const Kernels, k: *const ops.Kernels, s: cuda.Stream, l: ex.Layer
+     try cuda.launch.launch(e.main.down_combine, .{ .grid = comb, .block = .{ .x = @intCast(32 * slots) } }, s, &cb);
+ }
+ 
++/// The tensor-core path on rot_in's rows: gate/up with SwiGLU fused, down into fp32 rows a pair, slot-order combine.
++fn prompt(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, wts: u64, rows: usize, out: u64, sc: ex.Scratch, items: u64, count: u64, gy: u32) !void {
++    const d = l.dims;
++    const w = l.width;
++    const ptrs = struct {
++        x0: u64 = 0,
++        x1: u64 = 0,
++        tp0: u64,
++        tp1: u64,
++        svh0: u64,
++        svh1: u64,
++        suh_d: u64 = 0,
++        xd: u64 = 0,
++        y: u64 = 0,
++        k: usize,
++        n: usize,
++    };
++    const calls = [2]ptrs{
++        .{ .x0 = sc.xg, .x1 = sc.xu, .tp0 = l.gate, .tp1 = l.up, .svh0 = l.svh_g, .svh1 = l.svh_u, .suh_d = l.suh_d, .xd = sc.xd, .k = d, .n = w },
++        .{ .x0 = sc.xd, .x1 = sc.xd, .tp0 = l.down, .tp1 = l.down, .svh0 = l.svh_d, .svh1 = l.svh_d, .y = sc.y, .k = w, .n = d },
++    };
++    for (calls, 0..) |c, i| {
++        var a: cuda.Args = .{};
++        for ([_]u64{ c.x0, c.x1, c.tp0, c.tp1, sc.ids, items, count, sc.members, c.svh0, c.svh1, c.suh_d, c.xd, c.y }) |v| a.add(v);
++        for ([_]usize{ c.k, c.n, rows, sc.slots }) |v| a.add(i32d(v));
++        a.add(caps.gate);
++        a.add(caps.up);
++        const grid: cuda.Dim3 = .{ .x = @intCast(if (i == 0) w / 128 else d / 256), .y = gy };
++        try cuda.launch.launch(if (i == 0) e.p_gateup else e.p_down, .{ .grid = grid, .block = .{ .x = 256 } }, s, &a);
++    }
++    var cb: cuda.Args = .{};
++    for ([_]u64{ sc.y, wts, out }) |v| cb.add(v);
++    for ([_]usize{ d, sc.slots }) |v| cb.add(i32d(v));
++    try cuda.launch.launch(e.p_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128) }, .block = .{ .x = 32 } }, s, &cb);
++}
++
+ test "experts: Inkling's expert shapes have built tiles (gate/up 4608 -> 2304 whole and a rank's 1152, down back)" {
+     try std.testing.expectEqual(@as(u32, 4), try ex.plan(4608, 2304, true));
+     try std.testing.expectEqual(@as(u32, 4), try ex.plan(4608, 1152, true));
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index e9fc554e3..74a1b73ce 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -519,7 +519,7 @@ pub const Forward = struct {
+                 const w = @min(expert_rows, n - r0);
+                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+                 const sel = r0 * c.topk * 4;
+-                try experts.run(&f.m.experts, k, s, l.experts, caps, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
++                try experts.run(&f.m.experts, k, s, l.experts, caps, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, c.loop != null);
+             }
+             const mo = try f.summed(b.moe, n);
+             try ops.conv(k, s, .{ .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = 1, .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .hist = f.hist(sl, 3), .state_stride = @intCast(3 * h) }, streams);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 50b2ad7a3..a1bf866e0 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -286,6 +286,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DRAFT_BATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0 puts Mini's draft pass back on the per-stream absorbs and launches; default 1)" },
+     .{ .name = "TF_INKLING2_FIXED_BLOCK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 prices Mini's shared draft pass as one block a round; default 0, per head step)" },
+     .{ .name = "TF_INKLING2_CONV_SAVE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0 backs up conv states before a several-row window one copy a site; default 1)" },
++    .{ .name = "TF_INKLING2_PROMPT_EXPERTS", .scope = .inkling2, .kind = .u32, .forms = "a whole row count (Mini's expert calls of at least this many rows run on tensor cores; 0 off; default 256)" },
++    .{ .name = "TF_INKLING2_PTIMING_ROWS", .scope = .inkling2, .kind = .size, .min = 1, .max = 2048, .forms = "a whole row count from 1 to 2048 (ptiming's chunk at position 0 and each depth; unset: 2048)" },
+ };
+ 
+ /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 761865d6e..32481dc7a 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -216,6 +216,8 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_DRAFT_BATCH", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_CONV_SAVE", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_FIXED_BLOCK", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_EXPERTS", .raw = "512", .n = 512 },
++    .{ .name = "TF_INKLING2_PTIMING_ROWS", .raw = "512", .n = 512 },
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
+-- 
+2.53.0
+

@@ -1,0 +1,166 @@
+From c76630eba49a13700a9cd30073b4f36aa2fe9077 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:53:44 +1100
+Subject: [PATCH 47/47] inkling2: kept prompt states carry the DFlash2 ring
+
+A resumed prompt restarted the drafter's context at the kept state, so
+its drafts, and a block-verified reply, differed from a fresh pass. The
+drafter now takes in every prompt row, and a kept state holds its ring
+(40 MiB a rank) and where its context starts.
+---
+ zig/src/families/inkling2/dflash_run.zig |  9 +++------
+ zig/src/families/inkling2/drafts.zig     | 18 ++++++++++++------
+ zig/src/families/inkling2/engine.zig     | 10 +++++-----
+ zig/src/families/inkling2/kept.zig       | 21 ++++++++++++++-------
+ 4 files changed, 34 insertions(+), 24 deletions(-)
+
+diff --git a/zig/src/families/inkling2/dflash_run.zig b/zig/src/families/inkling2/dflash_run.zig
+index 60ff5917a..2558209c1 100644
+--- a/zig/src/families/inkling2/dflash_run.zig
++++ b/zig/src/families/inkling2/dflash_run.zig
+@@ -235,14 +235,11 @@ pub const Drafter = struct {
+         try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, s.handle), "cuMemcpyDtoDAsync");
+     }
+ 
+-    /// A prompt pass's rows [at, at + n) of a `len`-token prompt (taps at `taps`): those within the last window go in.
+-    pub fn prompt(x: *Drafter, s: cuda.Stream, slot: *Slot, taps: u64, at: usize, n: usize, len: usize) !void {
++    /// A prompt pass's rows [at, at + n) (taps at `taps`), every one: a state kept at a chunk has the window before it.
++    pub fn prompt(x: *Drafter, s: cuda.Stream, slot: *Slot, taps: u64, at: usize, n: usize) !void {
+         if (at == 0 or slot.to != at) slot.from = at; // a fresh pass, or one resumed from a kept state
+         slot.to = at + n;
+-        const keep = len -| df.window;
+-        if (at + n <= keep) return;
+-        const lo = keep -| at;
+-        try x.ingest(s, &.{.{ .ring = slot.ring, .taps = taps + lo * df.row_bytes, .n = n - lo, .p0 = at + lo }});
++        try x.ingest(s, &.{.{ .ring = slot.ring, .taps = taps, .n = n, .p0 = at }});
+     }
+ 
+     const Run = struct { ring: u64, taps: u64, n: usize, p0: usize };
+diff --git a/zig/src/families/inkling2/drafts.zig b/zig/src/families/inkling2/drafts.zig
+index 9ab44bd67..b57d41f2f 100644
+--- a/zig/src/families/inkling2/drafts.zig
++++ b/zig/src/families/inkling2/drafts.zig
+@@ -93,9 +93,9 @@ pub fn reserve(e: *Engine, slots: usize) !void {
+     };
+ }
+ 
+-/// A prompt call's `n` rows at `at` (taps in bp) of a `len`-token prompt on the bound slot.
+-pub fn prompt(e: *Engine, n: usize, at: usize, len: usize) !void {
+-    if (e.dflash) |x| return x.prompt(e.stream, &e.fslots[e.slot], e.bp.taps, at, n, len);
++/// A prompt call's `n` rows at `at` (taps in bp) on the bound slot.
++pub fn prompt(e: *Engine, n: usize, at: usize) !void {
++    if (e.dflash) |x| return x.prompt(e.stream, &e.fslots[e.slot], e.bp.taps, at, n);
+     if (e.drafter) |dr| try dr.absorb(e.stream, &e.dslots[e.slot], e.bp.taps, n, at);
+ }
+ 
+@@ -105,10 +105,16 @@ pub fn stash(e: *const Engine, slot: usize) ?u64 {
+     return if (e.drafter != null) e.dslots[slot].stash else null;
+ }
+ 
+-/// A kept state restored on the bound slot: it holds no drafter rows, so the drafter's context starts again there.
+-pub fn restart(e: *Engine) void {
++/// What a kept state holds of the bound slot's drafter: DFlash2's ring and where its context starts (DSpark: none).
++pub fn kept(e: *const Engine) @import("kept.zig").Extra {
++    if (e.fslots.len == 0) return .{};
++    return .{ .ptr = e.fslots[e.slot].ring, .len = df.ring_bytes, .from = e.fslots[e.slot].from };
++}
++
++/// A kept state restored on the bound slot: DFlash2's context goes on from the kept ring's `from`, DSpark's restarts.
++pub fn restart(e: *Engine, from: usize) void {
+     const at = e.pos();
+-    if (e.fslots.len > 0) e.fslots[e.slot] = .{ .ring = e.fslots[e.slot].ring, .stash = e.fslots[e.slot].stash, .from = at, .to = at };
++    if (e.fslots.len > 0) e.fslots[e.slot] = .{ .ring = e.fslots[e.slot].ring, .stash = e.fslots[e.slot].stash, .from = @min(from, at), .to = at };
+     if (e.dslots.len > 0) {
+         e.dslots[e.slot].from = at;
+         e.dslots[e.slot].to = at;
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index d5268dcab..b926beb49 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -281,7 +281,7 @@ pub const Engine = struct {
+             var g = f;
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             try g.run(st, &item);
+-            try drafts.prompt(e, n, at, ids.len);
++            try drafts.prompt(e, n, at);
+         }
+         if (end < ids.len) return null;
+         var t: [1]u32 = undefined;
+@@ -495,20 +495,20 @@ pub const Engine = struct {
+ 
+     /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
+     pub fn stateBytes(e: *const Engine) u64 {
+-        return kept.bytes(&e.c, &e.st.?, e.convBytes());
++        return kept.bytes(&e.c, &e.st.?, e.convBytes()) + drafts.kept(e).len;
+     }
+ 
+     /// The bound slot's state at its length kept under `id` (every rank keeps the same id).
+     pub fn keepAs(e: *Engine, id: u64, at: usize) !void {
+         if (at == 0 or at != e.pos()) return error.BadKeep;
+-        try e.states.save(e.d, e.stream, &e.c, &e.st.?, e.slot, id, at, e.convBytes());
++        try e.states.save(e.d, e.stream, &e.c, &e.st.?, e.slot, id, at, e.convBytes(), drafts.kept(e));
+     }
+ 
+     /// The bound slot restored to state `id` (it must be the state's slot, still holding its rows).
+     pub fn restoreState(e: *Engine, id: u64) !void {
+-        try e.states.restore(e.d, e.stream, &e.c, &e.st.?, e.slot, id);
++        const from = try e.states.restore(e.d, e.stream, &e.c, &e.st.?, e.slot, id, e.convBytes(), drafts.kept(e));
+         e.seqs[e.slot].rows = 0;
+-        drafts.restart(e);
++        drafts.restart(e, from);
+     }
+ 
+     /// Each request's kept rows absorbed (positions just below its committed length), then its block's drafts.
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index 37ff49a76..54438750d 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -5,7 +5,10 @@ const cfg = @import("shape.zig");
+ const fw = @import("forward.zig");
+ 
+ /// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it).
+-const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
++const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer, from: usize = 0 };
++
++/// Device bytes kept after the rings (DFlash2's drafter ring of the slot) and where that context starts.
++pub const Extra = struct { ptr: u64 = 0, len: usize = 0, from: usize = 0 };
+ 
+ /// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+ pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
+@@ -31,23 +34,27 @@ pub const Store = struct {
+         s.map.deinit(s.gpa);
+     }
+ 
+-    /// The slot's state at `at` copied under `id`.
+-    pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
++    /// The slot's state at `at` copied under `id`, `extra` after it.
++    pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize, extra: Extra) !void {
+         if (s.map.contains(id)) return error.BadKeep;
+-        var buf = try cuda.DeviceBuffer.alloc(d, bytes(c, st, conv));
++        const main = bytes(c, st, conv);
++        var buf = try cuda.DeviceBuffer.alloc(d, main + extra.len);
+         errdefer buf.free();
+         try copy(d, stream, c, st, slot, buf.ptr, true);
++        if (extra.len > 0) try move(d, stream, buf.ptr + main, extra.ptr, extra.len);
+         try stream.synchronize();
+-        try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf });
++        try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf, .from = extra.from });
+     }
+ 
+-    /// State `id` back into `slot` (its own, its global rows still there): rings, conv states and length.
+-    pub fn restore(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *fw.State, slot: usize, id: u64) !void {
++    /// State `id` back into `slot` (its own, its global rows still there): rings, conv states, length and `extra`.
++    pub fn restore(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *fw.State, slot: usize, id: u64, conv: usize, extra: Extra) !usize {
+         const x = s.map.get(id) orelse return error.SnapshotStale;
+         const buf = x.buf orelse return error.SnapshotStale;
+         if (x.slot != slot) return error.SnapshotElsewhere;
+         try copy(d, stream, c, st, slot, buf.ptr, false);
++        if (extra.len > 0) try move(d, stream, extra.ptr, buf.ptr + bytes(c, st, conv), extra.len);
+         st.pos[slot] = x.at;
++        return x.from;
+     }
+ 
+     /// A pass on `slot` from `from` rewrites its rows past it: the states that need them go (their ids stay, stale).
+-- 
+2.53.0
+

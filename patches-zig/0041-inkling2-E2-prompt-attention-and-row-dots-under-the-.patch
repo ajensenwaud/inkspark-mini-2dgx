@@ -1,0 +1,543 @@
+From 14c1f132a841caaa4ca1d8870102adced2002191 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:45:10 +1100
+Subject: [PATCH 41/42] inkling2: E2 prompt attention and row dots under the
+ kernel contract
+
+tf_ink2_fa2_slide, tf_ink2_fa2_global and the row dots tf_ink2_rowdot_tc32 and
+_tc16 get tests beside the old paths, with a late-bias, a no-sink and a
+one-chunk-short control. Records: nvcc 13.3 for all five SMs, 13.0 pending.
+---
+ .../core/contract/inkling2_attn_records.zig   |  6 +-
+ .../core/contract/inkling2_ops_records.zig    |  3 +
+ .../contract/measurements/pending_133.zig     |  5 ++
+ zig/tests/cuda/contract_inkling2_attn.zig     | 19 +++--
+ zig/tests/cuda/contract_inkling2_attn_ref.zig |  8 +-
+ .../cuda/contract_inkling2_attn_rows.zig      | 81 +++++++++++++++----
+ zig/tests/cuda/contract_inkling2_ops.zig      | 14 +++-
+ zig/tests/cuda/contract_inkling2_ops_rows.zig | 43 +++++++++-
+ zig/tests/cuda/contract_limits.zig            |  2 +-
+ 9 files changed, 149 insertions(+), 32 deletions(-)
+
+diff --git a/zig/src/core/contract/inkling2_attn_records.zig b/zig/src/core/contract/inkling2_attn_records.zig
+index 89df07409..0f14fd74e 100644
+--- a/zig/src/core/contract/inkling2_attn_records.zig
++++ b/zig/src/core/contract/inkling2_attn_records.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2's inkling2_attn, inkling2_pattn images: every SM's compile records (nvcc 13.0, 13.2, 13.3).
++//! Inkling 2's inkling2_attn, inkling2_pattn, inkling2_pfa2 images: every SM's compile records (nvcc 13.0, 13.2, 13.3).
+ const registry = @import("registry.zig");
+ 
+ /// nvcc 13.0's usage, the compiler of the release fatbins.
+@@ -12,6 +12,10 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2_pattn tf_ink2_attn_prompt", .symbol = "tf_ink2_attn_prompt", .image = "inkling2_pattn", .threads = 256, .dynamic = 98304, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
+     // Mini's fp8 prompt rows: e4m3 conversion needs sm_89, so sm_80/86 hold no image; 13.3 in pending_133
+     .{ .launch = .{ .name = "inkling2_pattn tf_ink2_kv_widen", .symbol = "tf_ink2_kv_widen", .image = "inkling2_pattn", .threads = 512, .min_sm = 89 }, .usage = .{ .{ .regs = 0, .static = 0 }, .{ .regs = 0, .static = 0 }, .{ .regs = 38, .static = 0, .bound = 512 }, .{ .regs = 38, .static = 0, .bound = 512 }, .{ .regs = 38, .static = 0, .bound = 512 } }, .later_pending = true },
++    // Mini's E2 prompt attention (prompt_fa2.cu): nvcc 13.3's usage; 13.0 has not built these images
++    .{ .launch = .{ .name = "inkling2_pfa2 tf_ink2_fa2_slide", .symbol = "tf_ink2_fa2_slide", .image = "inkling2_pfa2", .threads = 256, .dynamic = 86016, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 245, .static = 0, .bound = 256 }, .{ .regs = 245, .static = 0, .bound = 256 }, .{ .regs = 245, .static = 0, .bound = 256 }, .{ .regs = 247, .static = 0, .bound = 256 }, .{ .regs = 247, .static = 0, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2_pfa2 tf_ink2_fa2_global", .symbol = "tf_ink2_fa2_global", .image = "inkling2_pfa2", .threads = 256, .dynamic = 86016, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 223, .static = 0, .bound = 256 }, .{ .regs = 227, .static = 0, .bound = 256 }, .{ .regs = 227, .static = 0, .bound = 256 }, .{ .regs = 235, .static = 0, .bound = 256 }, .{ .regs = 235, .static = 0, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2_pfa2 tf_ink2_proj_t", .symbol = "tf_ink2_proj_t", .image = "inkling2_pfa2", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 } }, .later_pending = true },
+ };
+ /// nvcc 13.2's, where it differs: pending, as no 13.2 compiler has measured these images.
+ pub const cuda_132 = [_]registry.Override{};
+diff --git a/zig/src/core/contract/inkling2_ops_records.zig b/zig/src/core/contract/inkling2_ops_records.zig
+index a42bd6dd9..aa6f309c0 100644
+--- a/zig/src/core/contract/inkling2_ops_records.zig
++++ b/zig/src/core/contract/inkling2_ops_records.zig
+@@ -19,6 +19,9 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_rowdot_tiles", .symbol = "tf_ink2_rowdot_tiles", .image = "inkling2_rows", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 98, .static = 24576, .bound = 256 }, .{ .regs = 98, .static = 24576, .bound = 256 }, .{ .regs = 98, .static = 24576, .bound = 256 }, .{ .regs = 106, .static = 24576, .bound = 256 }, .{ .regs = 106, .static = 24576, .bound = 256 } } },
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_topk_warp", .symbol = "tf_ink2_topk_warp", .image = "inkling2_rows", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "inkling2 ops tf_ink2_prompt_tail", .symbol = "tf_ink2_prompt_tail", .image = "inkling2_rows", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 26, .static = 0, .bound = 32 }, .{ .regs = 30, .static = 0, .bound = 32 }, .{ .regs = 26, .static = 0, .bound = 32 }, .{ .regs = 24, .static = 0, .bound = 32 }, .{ .regs = 24, .static = 0, .bound = 32 } } },
++    // Mini's E2 prompt row dots: nvcc 13.3's usage; 13.0 has not built them
++    .{ .launch = .{ .name = "inkling2 rows tf_ink2_rowdot_tc32", .symbol = "tf_ink2_rowdot_tc32", .image = "inkling2_rows", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 } }, .later_pending = true },
++    .{ .launch = .{ .name = "inkling2 rows tf_ink2_rowdot_tc16", .symbol = "tf_ink2_rowdot_tc16", .image = "inkling2_rows", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 } }, .later_pending = true },
+ };
+ /// nvcc 13.2's, where it differs: pending (no 13.2 compiler measured).
+ pub const cuda_132 = [_]registry.Override{};
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 0e692b215..7297b4708 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -106,4 +106,9 @@ pub const records = [_]Override{
+     .{ .name = "inkling2 dspark tf_ink2_dsp_rnn_gate", .usage = .{ .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 21, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 }, .{ .regs = 20, .static = 0, .bound = 256 } } },
+     .{ .name = "inkling2 ops tf_ink2_topk_warp", .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 }, .{ .regs = 48, .static = 0, .bound = 256 } } },
+     .{ .name = "inkling2_attn tf_ink2_attn_pf", .usage = .{ .{ .regs = 209, .static = 0, .bound = 128 }, .{ .regs = 204, .static = 0, .bound = 128 }, .{ .regs = 204, .static = 0, .bound = 128 }, .{ .regs = 202, .static = 0, .bound = 128 }, .{ .regs = 202, .static = 0, .bound = 128 } } },
++    .{ .name = "inkling2_pfa2 tf_ink2_fa2_slide", .usage = .{ .{ .regs = 245, .static = 0, .bound = 256 }, .{ .regs = 245, .static = 0, .bound = 256 }, .{ .regs = 245, .static = 0, .bound = 256 }, .{ .regs = 247, .static = 0, .bound = 256 }, .{ .regs = 247, .static = 0, .bound = 256 } } },
++    .{ .name = "inkling2_pfa2 tf_ink2_fa2_global", .usage = .{ .{ .regs = 223, .static = 0, .bound = 256 }, .{ .regs = 227, .static = 0, .bound = 256 }, .{ .regs = 227, .static = 0, .bound = 256 }, .{ .regs = 235, .static = 0, .bound = 256 }, .{ .regs = 235, .static = 0, .bound = 256 } } },
++    .{ .name = "inkling2_pfa2 tf_ink2_proj_t", .usage = .{ .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 }, .{ .regs = 10, .static = 0, .bound = 256 } } },
++    .{ .name = "inkling2 rows tf_ink2_rowdot_tc32", .usage = .{ .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 } } },
++    .{ .name = "inkling2 rows tf_ink2_rowdot_tc16", .usage = .{ .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 64, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 } } },
+ };
+diff --git a/zig/tests/cuda/contract_inkling2_attn.zig b/zig/tests/cuda/contract_inkling2_attn.zig
+index 96e4f6408..21d2070d5 100644
+--- a/zig/tests/cuda/contract_inkling2_attn.zig
++++ b/zig/tests/cuda/contract_inkling2_attn.zig
+@@ -1,9 +1,10 @@
+-//! Inkling 2's attention kernels (inkling2/attention.cu, prompt_attention.cu) under the contract, with controls.
++//! Inkling 2's attention kernels (inkling2/attention.cu, prompt_attention.cu, prompt_fa2.cu) under the contract.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const check = @import("check.zig");
+ const g = @import("core").contract.gates;
+ const K = @import("inkling2").kernels;
++const E2 = @import("inkling2").prompt_e2;
+ const rows = @import("contract_inkling2_attn_rows.zig");
+ const prep = @import("contract_inkling2_attn_prep.zig");
+ const widen = @import("contract_inkling2_attn_widen.zig");
+@@ -12,8 +13,9 @@ const ref = @import("contract_minimax_glue_ref.zig");
+ /// The attention launches as the forward makes them: prep, the bias table, then the chunks and their merge.
+ pub const Set = struct {
+     k: K.Kernels = undefined,
++    k2: E2.Kernels = undefined,
+     loaded: bool = false,
+-    attns: [7]rows.Attn = undefined,
++    attns: [11]rows.Attn = undefined,
+     preps: [3]prep.Prep = undefined,
+     tables: [2]prep.Table = undefined,
+     widens: [2]ref.Gated(widen.Widen) = undefined,
+@@ -21,8 +23,12 @@ pub const Set = struct {
+     /// Every registration (the fold first: the split and prompt launches must equal its bits), then the controls.
+     pub fn init(set: *Set, gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel)) !void {
+         set.k = try K.Kernels.load(gpu.d);
+-        const forms = [_]struct { rows.Path, rows.Plant }{ .{ .sliding, .none }, .{ .fold, .none }, .{ .split, .none }, .{ .prompt, .none }, .{ .sliding, .late_bias }, .{ .fold, .no_sink }, .{ .prompt, .q_ulp } };
+-        for (&set.attns, forms) |*x, f| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = &set.k, .path = f[0], .plant = f[1] };
++        set.k2 = E2.Kernels.load(gpu.d) catch |err| {
++            set.k.unload();
++            return err;
++        };
++        const forms = [_]struct { rows.Path, rows.Plant }{ .{ .sliding, .none }, .{ .fold, .none }, .{ .split, .none }, .{ .prompt, .none }, .{ .e2_slide, .none }, .{ .e2_global, .none }, .{ .sliding, .late_bias }, .{ .fold, .no_sink }, .{ .prompt, .q_ulp }, .{ .e2_slide, .late_bias }, .{ .e2_global, .no_sink } };
++        for (&set.attns, forms) |*x, f| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = &set.k, .k2 = &set.k2, .path = f[0], .plant = f[1] };
+         for (&set.preps, [_]bool{ false, true, true }, 0..) |*x, global, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = &set.k, .global = global, .tau_off = i == 2 };
+         for (&set.tables, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = &set.k, .late = i == 1 };
+         for (&set.widens, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = .{ .kern = &set.k, .swapped = i == 1 } };
+@@ -30,11 +36,11 @@ pub const Set = struct {
+         errdefer set.deinit();
+         for (set.preps[0..2]) |*x| try list.append(a, x.kernel());
+         try list.append(a, set.tables[0].kernel());
+-        for (set.attns[0..4]) |*x| try list.append(a, x.kernel());
++        for (set.attns[0..6]) |*x| try list.append(a, x.kernel());
+         try list.append(a, set.widens[0].kernel());
+         try list.append(a, set.preps[2].kernel());
+         try list.append(a, set.tables[1].kernel());
+-        for (set.attns[4..]) |*x| try list.append(a, x.kernel());
++        for (set.attns[6..]) |*x| try list.append(a, x.kernel());
+         try list.append(a, set.widens[1].kernel());
+     }
+ 
+@@ -44,6 +50,7 @@ pub const Set = struct {
+         for (&set.preps) |*x| x.deinit();
+         for (&set.tables) |*x| x.deinit();
+         for (&set.widens) |*x| x.deinit();
++        set.k2.unload();
+         set.k.unload();
+         set.loaded = false;
+     }
+diff --git a/zig/tests/cuda/contract_inkling2_attn_ref.zig b/zig/tests/cuda/contract_inkling2_attn_ref.zig
+index 6fde5cee6..ef4686128 100644
+--- a/zig/tests/cuda/contract_inkling2_attn_ref.zig
++++ b/zig/tests/cuda/contract_inkling2_attn_ref.zig
+@@ -75,19 +75,25 @@ pub const Call = struct {
+     ring: usize,
+     window: usize, // 0: a global layer, every key from 0
+     exact: bool = false, // gate 4's rows: every p is 1 and every sum an integer below 2^24
++    fa2: bool = false, // E2 (prompt_fa2.cu): a global chunk's or a sliding row's keys in one accumulator
+ 
+     /// The fp32 sums' longest chain at a row: 4 mma (k16) a 64-key tile and its rescale, then the folds.
+     fn depth(call: *const Call, pos: usize) f64 {
+         const global = call.window == 0;
++        if (call.fa2) { // a 16,384-key chunk is 256 tiles; a sliding block's keys span at most 20
++            const n: f64 = @floatFromInt(pos / 16384 + 1);
++            return if (global) 256 * (4 * 17 + 1) + 2 * n + 8 else 20 * (4 * 17 + 1) + 2 + 8;
++        }
+         const tiles: f64 = if (global) 16 else 4; // a block's tiles: a 1,024-key sub-chunk, or a 256-key chunk
+         const chunks: f64 = @floatFromInt(if (global) pos / 16384 + 1 else 5);
+         const subs: f64 = if (global) 16 else 0;
+         return tiles * (4 * 17 + 1) + 2 * (subs + chunks) + 8;
+     }
+ 
+-    /// Rescales a key's weight meets (exp2f within 2 ulp, then a product): in-tile, sub-chunk and chunk folds.
++    /// Rescales a key's weight meets (exp2f within 2 ulp, then a product): in-tile, sub-chunk, chunk folds (E2: tiles).
+     fn rescales(call: *const Call, pos: usize) f64 {
+         const global = call.window == 0;
++        if (call.fa2) return (if (global) 256 + @as(f64, @floatFromInt(pos / 16384 + 1)) else 20) + 2;
+         return (if (global) 16 + 16 + @as(f64, @floatFromInt(pos / 16384 + 1)) else 4 + 5) + 2;
+     }
+ 
+diff --git a/zig/tests/cuda/contract_inkling2_attn_rows.zig b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+index 70e64e284..373b1d6ec 100644
+--- a/zig/tests/cuda/contract_inkling2_attn_rows.zig
++++ b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2's attention launches under the contract: sliding chunks, global chunks (fold, split, prompt), the merge.
++//! Inkling 2's attention launches under the contract, Mini's E2 prompt kernels (prompt_fa2.cu) among them.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -10,14 +10,26 @@ const contract = core.contract;
+ const c = contract.spec;
+ const g = contract.gates;
+ const K = ink.kernels;
++const E2 = ink.prompt_e2;
+ const D = ref.D;
+ const heads = ref.heads;
+ const kv = ref.kv;
+ const n_out = heads * D;
+ const global_ring = 4096; // global keys to 1M wrap a 4,096-slot ring (key p in slot p % ring): no 2 GiB cache needed
+ 
+-/// The launch kernels.attend picks: sliding chunks, a block a global chunk, a block a sub-chunk, one stream's prompt.
+-pub const Path = enum { sliding, fold, split, prompt };
++/// The launch kernels.attend or prompt_e2.attend picks: sliding, global (fold, split, prompt) or E2 prompt rows.
++pub const Path = enum {
++    sliding,
++    fold,
++    split,
++    prompt,
++    e2_slide,
++    e2_global,
++
++    fn e2(p: Path) bool {
++        return p == .e2_slide or p == .e2_global;
++    }
++};
+ 
+ /// A control's planted fault, through the device's inputs only: the served kernels run as they are.
+ pub const Plant = enum { none, late_bias, no_sink, q_ulp };
+@@ -32,6 +44,7 @@ fn depth(_: c.Shape) usize {
+ const sliding_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 4096 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 1048576 }, .{ .rows = 128, .n = n_out, .k = 300000 }, .{ .rows = 7, .n = n_out, .k = 1030 } };
+ const fold_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 128, .n = n_out, .k = 300000 }, .{ .rows = 70, .n = n_out, .k = 16390 }, .{ .rows = 2, .n = n_out, .k = 1048576 } };
+ const split_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 8, .n = n_out, .k = 1048576 }, .{ .rows = 64, .n = n_out, .k = 70000 }, .{ .rows = 33, .n = n_out, .k = 1030 } };
++const e2_slide_shapes = [_]c.Shape{ .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 1048576 }, .{ .rows = 130, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 7, .n = n_out, .k = 1030 } };
+ const prompt_shapes = [_]c.Shape{ .{ .rows = 130, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 18432 }, .{ .rows = 256, .n = n_out, .k = 1048576 } };
+ 
+ /// rows x 24 heads x 128 outputs; k: the first stream's context (its last row's position + 1).
+@@ -62,10 +75,25 @@ pub fn spec(path: Path) c.Spec {
+             x.tiles = .{ .{ .size = 64 }, no, .{ .size = 16384 } };
+             x.replaces = fold_name;
+         },
++        .e2_slide => {
++            x.name = "inkling2 attn tf_ink2_fa2_slide (E2: one stream's sliding prompt rows, sink and gate in the kernel)";
++            x.served = &e2_slide_shapes;
++            x.tiles = .{ .{ .size = 64 }, no, .{ .size = 1024 } };
++        },
++        .e2_global => {
++            x.name = "inkling2 attn tf_ink2_fa2_global + tf_ink2_merge (E2: one stream's global prompt rows)";
++            x.served = &prompt_shapes;
++            x.tiles = .{ .{ .size = 64 }, no, .{ .size = 16384 } };
++        },
+     }
+     return x;
+ }
+ 
++/// x on a grid of 1/`steps`, inside (-2, 2) and so held exactly by bf16 (at most 8 significant bits).
++fn grid(x: f64, steps: f64) f64 {
++    return std.math.clamp(@round(x * steps), -(2 * steps - 1), 2 * steps - 1) / steps;
++}
++
+ /// Gate 4's value at key p of column col: period 1,024, its second half the first's negation a key along, + 1 on 8.
+ fn periodic(p: usize, col: usize) f64 {
+     const i = p % 1024;
+@@ -77,6 +105,7 @@ fn periodic(p: usize, col: usize) f64 {
+ pub const Attn = struct {
+     rig: rig_.Rig,
+     k: *const K.Kernels,
++    k2: ?*const E2.Kernels = null, // the E2 paths' kernels
+     path: Path,
+     plant: Plant = .none,
+     shape: c.Shape = undefined,
+@@ -90,12 +119,14 @@ pub const Attn = struct {
+     tab: []u16 = &.{},
+     sink: []u16 = &.{},
+     gate: []u16 = &.{},
++    rel: []u16 = &.{}, // E2: [rows][heads][16] and rel_logits_proj [16][1024], whose dots the table holds exactly
++    proj: []u16 = &.{},
+     pos: []usize = &.{},
+     stream: []usize = &.{},
+     tol: []f64 = &.{},
+     dev: Dev = .{},
+ 
+-    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
++    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0, rel: u64 = 0, proj_t: u64 = 0 };
+ 
+     pub fn deinit(self: *Attn) void {
+         self.free();
+@@ -104,7 +135,7 @@ pub const Attn = struct {
+ 
+     fn free(self: *Attn) void {
+         const a = self.rig.gpu.gpa;
+-        inline for (.{ "q", "kc", "vc", "tab", "sink", "gate" }) |f| {
++        inline for (.{ "q", "kc", "vc", "tab", "sink", "gate", "rel", "proj" }) |f| {
+             a.free(@field(self, f));
+             @field(self, f) = &.{};
+         }
+@@ -120,8 +151,8 @@ pub const Attn = struct {
+         var s = spec(self.path);
+         s.name = switch (self.plant) {
+             .none => s.name,
+-            .late_bias => "control: inkling2 attn sliding rows read each distance's bias one distance late",
+-            .no_sink => "control: inkling2 attn global fold rows merged without their sink",
++            .late_bias => if (self.path.e2()) "control: inkling2 attn E2 sliding rows take each distance's bias one distance late" else "control: inkling2 attn sliding rows read each distance's bias one distance late",
++            .no_sink => if (self.path.e2()) "control: inkling2 attn E2 global rows merged without their sink" else "control: inkling2 attn global fold rows merged without their sink",
+             .q_ulp => "control: inkling2 attn prompt rows with one q value a bf16 step up (bit equality must see it)",
+         };
+         return .{ .spec = s, .ctx = self, .vt = &vt, .control = if (self.plant == .none) null else .shapes };
+@@ -134,7 +165,7 @@ pub const Attn = struct {
+     }
+ 
+     fn call(self: *const Attn) ref.Call {
+-        return .{ .q = self.q, .k = self.kc, .v = self.vc, .tab = self.tab, .sink = self.sink, .gate = self.gate, .pos = self.pos, .stream = self.stream, .ring = self.layer.ring, .window = self.layer.window, .exact = self.fill == .stress };
++        return .{ .q = self.q, .k = self.kc, .v = self.vc, .tab = self.tab, .sink = self.sink, .gate = self.gate, .pos = self.pos, .stream = self.stream, .ring = self.layer.ring, .window = self.layer.window, .exact = self.fill == .stress, .fa2 = self.path.e2() };
+     }
+ 
+     /// Two streams for decode windows (2..128 rows; the second at half the context), else one; prompt: one.
+@@ -147,9 +178,9 @@ pub const Attn = struct {
+         self.fill = fill;
+         const a = self.rig.gpu.gpa;
+         const rows = shape.rows;
+-        self.layer = if (self.path == .sliding) K.Layer.sliding(1024, 2048) else .{ .window = 0, .ring = global_ring, .chunk = K.global_chunk, .tau = true };
++        self.layer = if (self.path == .sliding or self.path == .e2_slide) K.Layer.sliding(1024, 2048) else .{ .window = 0, .ring = global_ring, .chunk = K.global_chunk, .tau = true };
+         const ring: usize = self.layer.ring;
+-        self.streams = if (self.path != .prompt and rows >= 2 and rows <= 128) 2 else 1;
++        self.streams = if (self.path != .prompt and !self.path.e2() and rows >= 2 and rows <= 128) 2 else 1;
+         const n1 = if (self.streams == 2) rows / 2 else 0;
+         const n0 = rows - n1;
+         const last1 = @max(n1, shape.k / 2);
+@@ -185,6 +216,10 @@ pub const Attn = struct {
+         d.seg_of = try self.rig.input(std.mem.sliceAsBytes(pos32[rows..]));
+         d.segs = try self.rig.input(std.mem.sliceAsBytes(segs[0..self.streams]));
+         d.tiles = try self.rig.input(std.mem.sliceAsBytes(tiles[0..self.n_tiles]));
++        if (self.path.e2()) {
++            d.rel = try self.rig.input(std.mem.sliceAsBytes(self.rel));
++            d.proj_t = try self.rig.scratch(ref.d_rel * ref.extent * 2);
++        }
+         try self.planted();
+         const per: usize = if (self.path == .split) K.subs else 1;
+         const parts = rows * heads * K.slotsFor(self.layer, shape.k) * per;
+@@ -206,6 +241,9 @@ pub const Attn = struct {
+         self.tab = try a.alloc(u16, rows * heads * ref.extent);
+         self.sink = try a.alloc(u16, rows * heads);
+         self.gate = try a.alloc(u16, rows * n_out);
++        self.rel = try a.alloc(u16, rows * heads * ref.d_rel);
++        self.proj = try a.alloc(u16, ref.d_rel * ref.extent);
++        const e2 = self.path.e2();
+         const amp: f64 = if (self.fill == .nonfinite) 0.3 else 3; // non-finite rows: no p underflows, so 0 x inf never meets
+         var x: [D]f64 = undefined;
+         for (0..rows * heads) |rh| {
+@@ -226,13 +264,16 @@ pub const Attn = struct {
+             const col0 = (slot / ring % kv) * D;
+             for (self.vc[slot * D ..][0..D], x, 0..) |*o, v, dd| o.* = ref.bits(if (stress) periodic(slot % ring, col0 + dd) else v * inv);
+         }
++        // E2's bias mma sums exactly on 2^-6 proj and 2^-7 rel grids, so the bf16 table below is the device's own
+         var proj: [ref.d_rel * ref.extent]f64 = undefined;
+-        for (&proj) |*p| p.* = ref.rn(rng.floatNorm(f64) * 0.5);
++        for (&proj) |*p| p.* = if (e2) grid(rng.floatNorm(f64) * 0.5, 64) else ref.rn(rng.floatNorm(f64) * 0.5);
++        for (self.proj, proj) |*o, p| o.* = ref.bits(p);
+         var rel: [ref.d_rel]f64 = undefined;
+         for (0..rows * heads) |rh| {
+             for (&rel) |*v| v.* = rng.floatNorm(f64);
+-            const f = ref.clipFactor(&rel, ref.rel_clip);
+-            for (&rel) |*v| v.* = ref.rn(v.* * f);
++            const f = if (e2) 1 else ref.clipFactor(&rel, ref.rel_clip); // E2's grid keeps |rel| under 4: no clip
++            for (&rel) |*v| v.* = if (e2) (if (stress) 0 else grid(v.* * 0.35, 128)) else ref.rn(v.* * f);
++            for (self.rel[rh * ref.d_rel ..][0..ref.d_rel], rel) |*o, v| o.* = ref.bits(v);
+             for (self.tab[rh * ref.extent ..][0..ref.extent], 0..) |*o, dd| {
+                 var acc: f64 = 0;
+                 for (rel, 0..) |rv, j| acc += rv * proj[j * ref.extent + dd];
+@@ -270,11 +311,18 @@ pub const Attn = struct {
+         const a = self.rig.gpu.gpa;
+         const d = &self.dev;
+         d.q_run = d.q;
+-        d.tab_run = d.tab;
++        d.tab_run = if (self.path.e2()) try self.rig.input(std.mem.sliceAsBytes(self.proj)) else d.tab;
+         d.sink_run = d.sink;
+         switch (self.plant) {
+             .none => {},
+-            .late_bias => {
++            .late_bias => if (self.path.e2()) { // proj^T is the kernel's table: distance d takes d + 1's taps
++                const t = try a.alloc(u16, self.proj.len);
++                defer a.free(t);
++                for (0..ref.d_rel) |j| for (0..ref.extent) |dd| {
++                    t[j * ref.extent + dd] = if (dd + 1 < ref.extent) self.proj[j * ref.extent + dd + 1] else 0;
++                };
++                d.tab_run = try self.rig.input(std.mem.sliceAsBytes(t));
++            } else {
+                 const t = try a.dupe(u16, self.tab);
+                 defer a.free(t);
+                 for (0..t.len / ref.extent) |rh| for (0..ref.extent) |dd| {
+@@ -297,7 +345,7 @@ pub const Attn = struct {
+         }
+     }
+ 
+-    /// kernels.attend as the forward calls it; `path` picks its branch through `streams` and the partial room.
++    /// kernels.attend as the forward calls it; `tab` is the table, or rel_logits_proj on the E2 paths.
+     fn launch(self: *Attn, path: Path, q: u64, tab: u64, sink: u64, out: u64) !void {
+         const d = self.dev;
+         var r: K.Rows = .{ .rows = @intCast(self.shape.rows), .heads = heads, .kv_heads = kv, .pos = d.pos, .seg_of = d.seg_of, .segs = d.segs, .tiles = d.tiles, .n_tiles = self.n_tiles, .last_pos = @intCast(self.shape.k - 1), .streams = @intCast(self.streams) };
+@@ -307,6 +355,7 @@ pub const Attn = struct {
+             .sliding, .prompt => {},
+             .fold => r.streams = 2, // the dispatcher's multi-stream branch: a block a chunk, its sub-chunks folded in order
+             .split => slots = self.shape.rows * heads * stride * K.subs,
++            .e2_slide, .e2_global => return E2.attend(self.k2.?, self.k, self.rig.s, r, self.layer, stride, q, d.rel, tab, d.proj_t, .{ .k = d.kc, .v = d.vc }, d.po, d.pml, sink, d.gate, out),
+         }
+         try K.attend(self.k, self.rig.s, r, self.layer, stride, slots, q, .{ .k = d.kc, .v = d.vc }, tab, d.po, d.pml, sink, d.gate, out);
+     }
+diff --git a/zig/tests/cuda/contract_inkling2_ops.zig b/zig/tests/cuda/contract_inkling2_ops.zig
+index ce1e72a94..65bd2ef93 100644
+--- a/zig/tests/cuda/contract_inkling2_ops.zig
++++ b/zig/tests/cuda/contract_inkling2_ops.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2's glue (inkling2/ops.cu, rows.cu) under the contract, with controls.
++//! Inkling 2's glue (inkling2/ops.cu, rows.cu, Mini's E2 mma row dots) under the contract, with controls.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const check = @import("check.zig");
+@@ -16,10 +16,11 @@ const groups = .{ "embeds", "mixes", "dots", "topks", "topkws", "gateups", "conv
+ 
+ pub const Set = struct {
+     k: ref.Kernels = undefined,
++    k2: @import("inkling2").prompt_e2.Kernels = undefined,
+     loaded: bool = false,
+     mixes: [7]G(mix.Mix) = undefined,
+     embeds: [2]G(rows.Embed) = undefined,
+-    dots: [6]G(rows.Rowdot) = undefined,
++    dots: [10]G(rows.Rowdot) = undefined,
+     caps: [2]G(rows.Softcap) = undefined,
+     topks: [2]K(route.Topk) = undefined,
+     topkws: [2]K(route.Topk) = undefined, // the forward's router: a warp a row
+@@ -35,14 +36,18 @@ pub const Set = struct {
+     /// Every registration, each control after the kernel it breaks, appended to `list`.
+     pub fn init(set: *Set, gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel)) !void {
+         set.k = try ref.Kernels.load(gpu.d);
++        set.k2 = @import("inkling2").prompt_e2.Kernels.load(gpu.d) catch |err| {
++            set.k.unload();
++            return err;
++        };
+         set.loaded = true;
+         const k = &set.k;
+         const rig: @import("contract_rig.zig").Rig = .{ .gpu = gpu, .s = s };
+         const forms = [_]mix.Form{ .attn, .mlp, .first, .attn, .mlp, .first, .mlp };
+         for (&set.mixes, forms, 0..) |*x, f, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .form = f, .narrow = i >= 3 and i < 6, .fault = if (i == 6) .short else .none } };
+         for (&set.embeds, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .shifted = i == 1 } };
+-        const dots = [_]rows.Dot{ .router, .sink, .taps, .router, .taps, .router };
+-        for (&set.dots, dots, 0..) |*x, d, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .dot = d, .tiles = i == 3 or i == 4, .short = i == 5 } };
++        const dots = [_]rows.Dot{ .router, .sink, .taps, .router, .taps, .router, .router, .sink, .taps, .router };
++        for (&set.dots, dots, 0..) |*x, d, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .e2 = if (i >= 6) &set.k2 else null, .dot = d, .tiles = i == 3 or i == 4, .short = i == 5 or i == 9 } };
+         for (&set.caps, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .wrong = i == 1 } };
+         for (&set.topks, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .unbiased = i == 1 } };
+         for (&set.topkws, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .unbiased = i == 1, .warp = true } };
+@@ -61,6 +66,7 @@ pub const Set = struct {
+     pub fn deinit(set: *Set) void {
+         if (!set.loaded) return;
+         inline for (groups) |f| for (&@field(set, f)) |*x| x.deinit();
++        set.k2.unload();
+         set.k.unload();
+         set.loaded = false;
+     }
+diff --git a/zig/tests/cuda/contract_inkling2_ops_rows.zig b/zig/tests/cuda/contract_inkling2_ops_rows.zig
+index cb17ac6cb..8b6df21e3 100644
+--- a/zig/tests/cuda/contract_inkling2_ops_rows.zig
++++ b/zig/tests/cuda/contract_inkling2_ops_rows.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2's row kernels under the contract: tf_ink2_embed, tf_ink2_rowdot (tf_ink2_rowdot_tiles its twin), softcap.
++//! Inkling 2's row kernels under the contract: embed, rowdot (+ tiles), softcap, E2's rowdot_tc32 and _tc16.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -11,6 +11,8 @@ const Iv = ref.Iv;
+ const Sums = ref.Sums;
+ const ops = ref.ops;
+ const C = ref.hidden;
++const E2 = @import("inkling2").prompt_e2;
++const mini_hidden = 2304;
+ 
+ /// Rows of the fixture's table: ids are a bijection of the rows, so planted rows stay in their rows.
+ const table_rows = 4096;
+@@ -111,6 +113,30 @@ fn dotDepth(s: c.Shape) usize {
+     return (s.k + 31) / 32 + 5;
+ }
+ 
++/// 32-input chunks in order, each two mma k-steps of 16 (a tensor-core add may truncate: twice its chain).
++fn tcDepth(s: c.Shape) usize {
++    return 2 * (s.k / 16) + 1;
++}
++
++/// Mini's prompt rows x outputs (128 experts, a rank's 12 sinks, 16 taps) x 2,304; short: one 32-input chunk unread.
++pub fn tcSpec(d: Dot, short: bool) c.Spec {
++    const H = mini_hidden;
++    const served: []const c.Shape = switch (d) {
++        .router => &.{ .{ .rows = 2048, .n = 128, .k = H }, .{ .rows = 1, .n = 128, .k = H }, .{ .rows = 37, .n = 128, .k = H }, .{ .rows = 64, .n = 128, .k = H } },
++        .sink => &.{ .{ .rows = 2048, .n = 12, .k = H }, .{ .rows = 1, .n = 12, .k = H }, .{ .rows = 100, .n = 12, .k = H } },
++        .taps => &.{ .{ .rows = 2048, .n = 16, .k = H }, .{ .rows = 1, .n = 16, .k = H }, .{ .rows = 100, .n = 16, .k = H } },
++    };
++    const names = [3][]const u8{ "inkling2 rows tf_ink2_rowdot_tc32 router (E2 prompt rows: bf16 mma, fp32 sigmoid scores)", "inkling2 rows tf_ink2_rowdot_tc16 attention sinks (E2 prompt rows: bf16 mma, bf16 logits as forward.zig)", "inkling2 rows tf_ink2_rowdot_tc16 dynamic conv taps (E2 prompt rows: bf16 mma, fp32)" };
++    var s: c.Spec = .{ .name = names[@backingInt(d)], .accum = .f32, .depth = tcDepth, .out = if (d == .sink) .bf16 else .f32, .served = served };
++    s.tiles = .{ .{ .size = 64 }, .{ .size = if (d == .router) 32 else 16 }, .{} };
++    if (short) {
++        s.name = "control: inkling2 rows tf_ink2_rowdot_tc32 router one 32-input chunk short";
++        s.tiles = .{ .{}, .{}, .{} };
++        s.served = served[0..2];
++    }
++    return s;
++}
++
+ /// Rows x outputs x hidden; tiles: calls of 32 rows or more with fp32 out (router, taps), bit-equal to tf_ink2_rowdot.
+ pub fn dotSpec(d: Dot, tiles: bool, short: bool) c.Spec {
+     const plain: []const c.Shape = switch (d) { // comptime arrays: a spec outlives this call
+@@ -141,6 +167,7 @@ pub fn dotSpec(d: Dot, tiles: bool, short: bool) c.Spec {
+ /// out[row, j] = act(x[row] . W[j]) in fp32 over bf16 inputs.
+ pub const Rowdot = struct {
+     kern: *const ops.Kernels,
++    e2: ?*const E2.Kernels = null, // set: the E2 mma row dots (tcSpec) instead of ops.rowdot
+     dot: Dot,
+     tiles: bool = false,
+     short: bool = false,
+@@ -154,6 +181,7 @@ pub const Rowdot = struct {
+     pub const sums = {};
+ 
+     pub fn spec(self: *const Rowdot) c.Spec {
++        if (self.e2 != null) return tcSpec(self.dot, self.short);
+         return dotSpec(self.dot, self.tiles, self.short);
+     }
+ 
+@@ -208,6 +236,15 @@ pub const Rowdot = struct {
+     }
+ 
+     pub fn run(self: *Rowdot, rig: *rig_.Rig) !void {
++        if (self.e2) |k2| {
++            const act: i32 = switch (self.dot) {
++                .router => 1,
++                .sink => 2,
++                .taps => 0,
++            };
++            const k = self.shape.k - @as(usize, if (self.short) 32 else 0); // the control: x's row stride is k - 32
++            return E2.rowdot(k2, rig.s, self.dev[0], self.dev[1], self.out, self.shape.rows, self.shape.n, k, act);
++        }
+         if (self.short) return self.plain(rig.s, self.out, self.shape.k - 32);
+         if (!self.tiles) return self.plain(rig.s, self.out, self.shape.k);
+         const d = self.dot;
+@@ -231,8 +268,8 @@ pub const Rowdot = struct {
+         defer a.free(scratch);
+         for (0..self.shape.rows) |r| for (0..self.shape.n) |j| {
+             for (terms, self.x[r * K ..][0..K], self.w[j * K ..][0..K]) |*t, xv, wv| t.* = Iv.of(ref.bf(xv) * ref.bf(wv));
+-            var v = s.sum(terms, dotDepth(self.shape), scratch);
+-            if (self.dot != .taps) v = ref.sigmoid(v);
++            var v = s.sum(terms, self.spec().depth(self.shape), scratch);
++            if (self.dot == .router or (self.dot == .sink and self.e2 == null)) v = ref.sigmoid(v); // E2: the sink raw
+             out[r * self.shape.n + j] = if (self.dot == .sink) v.bf() else v;
+         };
+     }
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 0d58cc42e..0288224c4 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -32,7 +32,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "tree_round", "act_rows", "gdn_prep", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "vit", "embed_rows", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "nemo_audio", "moss_image", "idol", "idol_decoder", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_pfa2", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_pexperts", "inkling2_vision", "inkling2_dspark", "inkling2_loop" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     if (std.mem.eql(u8, name, "contract_controls")) return if (options.controls) &controls.bytes else &.{};
+     return error.UnknownContractImage;
+-- 
+2.53.0
+

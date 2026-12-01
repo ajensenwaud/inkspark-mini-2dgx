@@ -1,0 +1,217 @@
+From 1f3ea8e817027c7444119bdc9f483182fde08fae Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:39:01 +1100
+Subject: [PATCH 44/45] lanes: DFlash2 streams hold their whole block and every
+ width drafts
+
+A fixed 8-row block costs one pass at any depth, so with
+TF_INKLING2_DFLASH2_VCAP=1 (default) every drafting stream holds its
+whole block and the verify allocation keeps the rows worth their cost.
+Rows are only dropped, so output is unchanged. Under DFlash2 shared
+rounds draft at every width (plain_streams 0); DSpark keeps 4. Served on
+the pair, eight greedy code streams went 224 -> 292 tok/s.
+
+After MiaAI-Lab's patch 0031.
+---
+ zig/src/core/lanes/config.zig                |  6 ++++++
+ zig/src/core/lanes/depth.zig                 |  2 ++
+ zig/src/core/lanes/engine.zig                |  1 +
+ zig/src/core/lanes/shared_drafts.zig         | 18 ++++++++++++++++++
+ zig/src/families/inkling2/dflash_chances.zig |  8 ++++++--
+ zig/src/families/inkling2/lanes.zig          |  8 +++++---
+ zig/src/families/inkling2/native.zig         |  2 +-
+ zig/src/platform/environment.zig             |  1 +
+ zig/src/platform/environment_test.zig        |  1 +
+ 9 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 94c02370b..4275f1a74 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -48,6 +48,8 @@ pub const Model = struct {
+     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
+     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
+     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
++    fresh_holds: bool = false, // granted_depth: a shared round holds every drafting stream at full depth (a fixed block)
++    fresh_lone: bool = false, // granted_depth: a lone stream's grant of none holds again the next round
+     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
+     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
+     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off)
+@@ -86,6 +88,8 @@ pub const Config = struct {
+     batch_streams: u32,
+     node_probabilities: bool,
+     granted_depth: bool = false, // Model.granted_depth
++    fresh_holds: bool = false, // Model.fresh_holds
++    fresh_lone: bool = false, // Model.fresh_lone
+     plain_streams: u32 = 0, // Model.plain_streams
+     fill_lanes: u32 = 0, // rows a window may grow to with suffix-match branches (0: off; lanes/fill.zig)
+     fill_match: u32 = 8, // context tokens a suffix-match branch must match (shorter ones are coincidental phrases)
+@@ -176,6 +180,8 @@ pub const Config = struct {
+             .batch_streams = if (streams) (if (m.max_streams != 0) m.max_streams else 32) else 1,
+             .node_probabilities = m.draft_probabilities or m.draft_confidence != null,
+             .granted_depth = m.granted_depth and m.draft_probabilities,
++            .fresh_holds = m.fresh_holds and m.granted_depth and m.draft_probabilities,
++            .fresh_lone = m.fresh_lone and m.granted_depth and m.draft_probabilities,
+             .plain_streams = m.plain_streams,
+             .draft_streams = m.draft_streams,
+             .head_trees = m.head_trees,
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 11e11b663..5c620bdee 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -67,6 +67,7 @@ pub const Rule = struct {
+     copy_guard: bool = false, // a lone stream's copies compete with its own plain rounds (Config.copy_guard)
+     node_probabilities: bool,
+     granted_depth: bool = false, // node_probabilities: a stream drafts its last grant plus draft_slack, lone ones too
++    fresh_lone: bool = false, // granted_depth: a grant of none holds the deepest chain again (Model.fresh_lone)
+     confidence_floor: ?f64 = null,
+     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off; a family's switch)
+     batch_rows: u32,
+@@ -285,6 +286,7 @@ pub const Rule = struct {
+         const granted = who.granted orelse return most;
+         _ = try r.rates(who);
+         const st = &who.state.*.?;
++        if (granted == 0 and r.fresh_lone) return most;
+         if (granted == 0) return if (!r.plain_guard or r.probePlain(st)) @min(most, r.k.draft_slack) else 0;
+         st.plain = 0;
+         st.wait = r.k.depth_probe_every;
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 285fd9c9c..1508395cb 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -75,6 +75,7 @@ pub const Engine = struct {
+                 .copy_guard = cfg.copy_guard,
+                 .node_probabilities = cfg.node_probabilities,
+                 .granted_depth = cfg.granted_depth,
++                .fresh_lone = cfg.fresh_lone,
+                 .confidence_floor = cfg.draft_confidence,
+                 .plain_streams = cfg.plain_streams,
+                 .batch_rows = cfg.batch_rows,
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 2582513ac..ed8f3a43f 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -11,6 +11,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+     const probs = try a.alloc([]const f64, plans.len);
+     const neural = try a.alloc(bool, plans.len);
+     const sampled = win.anySampled(plans);
++    if (e.cfg.fresh_holds and plans.len > 1) return freshHolds(e, plans, heads, out);
+     const limits = try costLimits(e, plans, heads, sampled, out);
+     var live: usize = 0;
+     for (plans, fixed, probs, neural, 0..) |p, *fx, *pr, *head, i| {
+@@ -69,6 +70,23 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+     if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, out);
+ }
+ 
++/// Model.fresh_holds (after MiaAI-Lab's patch 0031): every drafting stream of a shared round holds its deepest chain. A
++/// fixed block costs the same at any depth and its chances are this round's own, so the verify allocation prices its
++/// rows by them; a stale grant never keeps a stream from drafting. Forced, copying, paused or finished streams hold none.
++fn freshHolds(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
++    for (heads, out) |i, *budget| {
++        const s = plans[i].stream;
++        budget.* = 0;
++        if (s.finished or s.paused or s.force.items.len > 0 or !s.drafts) continue;
++        if ((try win.copyProposal(e, s)).tokens.len > 0) continue;
++        const cap = if (e.backend.vtable.draft_capacity) |f| f(e.backend.ptr, s) else e.cfg.most_drafts;
++        const shared = if (e.cfg.shared_drafts > 0) e.cfg.shared_drafts else e.cfg.most_drafts;
++        const chain = if (e.cfg.shared_mtp_cap > 0) e.cfg.shared_mtp_cap else e.cfg.most_drafts;
++        budget.* = @min(cap, shared, chain, e.cfg.most_drafts, @as(u32, @intCast(@max(0, s.draftRoom() - 1))));
++    }
++    depth.Rule.capPass(out, e.rule.batch_rows);
++}
++
+ // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.
+ fn noCopy(_: *anyopaque, _: *const depth.Who) bool {
+     return false;
+diff --git a/zig/src/families/inkling2/dflash_chances.zig b/zig/src/families/inkling2/dflash_chances.zig
+index 478ad3cb0..c12e9bf8f 100644
+--- a/zig/src/families/inkling2/dflash_chances.zig
++++ b/zig/src/families/inkling2/dflash_chances.zig
+@@ -7,13 +7,17 @@ const env = @import("sys").environment;
+ pub const Chances = struct {
+     on: bool = false, // chances for a lone stream
+     shared: bool = false, // and for every stream of a shared round
++    vcap: bool = false, // every drafting stream holds its whole block each round, verify rows by these chances
+     landing: lanes.draft_tree.Landing = .{},
+ 
+-    /// TF_INKLING2_DFLASH2_CHANCES: 0 off (the depth rule's per-depth rates), 1 a lone stream only, 2 every stream.
++    /// TF_INKLING2_DFLASH2_CHANCES: 0 off (the depth rule's per-depth rates), 1 a lone stream only, 2 every stream;
++    /// TF_INKLING2_DFLASH2_VCAP (default 1, after MiaAI-Lab's patch 0031): chances at every stream count, fresh holds.
+     pub fn init() !Chances {
+         comptime env.registered("TF_INKLING2_DFLASH2_CHANCES");
++        comptime env.registered("TF_INKLING2_DFLASH2_VCAP");
+         const v = try env.read(u64, "TF_INKLING2_DFLASH2_CHANCES", 1);
+-        return .{ .on = v >= 1, .shared = v >= 2 };
++        const vcap = v >= 1 and try env.read(u64, "TF_INKLING2_DFLASH2_VCAP", 1) == 1;
++        return .{ .on = v >= 1, .shared = v >= 2 or vcap, .vcap = vcap };
+     }
+ 
+     /// A window's `verified` drafts (their chances) against its `kept` rows: each draft up to the first miss counts.
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index d0cc64301..6cd279d53 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -49,11 +49,11 @@ const dflash_hold_costs = [_]lanes.hold_price.HoldCost{
+     .{ .streams = 8, .depth = 1, .ms = 5.52 }, .{ .streams = 8, .depth = 7, .ms = 5.52 },
+ };
+ 
+-/// TF_INKLING2_PLAIN_STREAMS, else Small 2 (its per-stream pass lost 5-10 % at 4-8 streams), Mini 4 (verify cost).
+-pub fn plainStreams(mini: bool) !u32 {
++/// TF_INKLING2_PLAIN_STREAMS, else Small 2 (5-10 % lost at 4-8 streams), Mini 4 under DSpark, 0 under DFlash2.
++pub fn plainStreams(mini: bool, flash: bool) !u32 {
+     const env = @import("sys").environment;
+     comptime env.registered("TF_INKLING2_PLAIN_STREAMS");
+-    return @intCast(try env.read(u64, "TF_INKLING2_PLAIN_STREAMS", if (mini) 4 else 2));
++    return @intCast(try env.read(u64, "TF_INKLING2_PLAIN_STREAMS", if (flash) 0 else if (mini) 4 else 2));
+ }
+ 
+ /// TF_INKLING2_FIXED_BLOCK=1: Mini's shared rounds price the draft pass as one block a round (default 0: per step).
+@@ -123,6 +123,8 @@ pub const Lanes = struct {
+             .fixed_draft_block = priced or (head and mini and self.fixed_block), // about the same cost at any depth
+             .draft_probabilities = priced,
+             .granted_depth = priced,
++            .fresh_holds = priced and self.chances.vcap, // a fixed block's chances are this round's own
++            .fresh_lone = priced and self.chances.vcap,
+             .draft_slack = if (priced) max_held else 0,
+             .hold_costs = if (priced) &dflash_hold_costs else &.{},
+             .copy_drafts = false,
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 7f98f132a..c4998fb15 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -177,7 +177,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         std.process.exit(0);
+     }
+     own.link.?.asleep = cuda.tp_watch.open();
+-    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? }, .plain_streams = try ink_lanes.plainStreams(own.e.c.loop != null), .fixed_block = try ink_lanes.fixedBlock(), .chances = try @import("dflash_chances.zig").Chances.init() };
++    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? }, .plain_streams = try ink_lanes.plainStreams(own.e.c.loop != null, own.e.dflash != null), .fixed_block = try ink_lanes.fixedBlock(), .chances = try @import("dflash_chances.zig").Chances.init() };
+     if (lim) |l| own.offer = try pictures.Offer.init(gpa, io, l);
+     return .{
+         .backend = own.lanes.backend(),
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 2ccdfec16..3510b1a13 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -295,6 +295,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DFLASH2", .scope = .inkling2, .kind = .path, .forms = "the DFlash2 draft model's folder without control characters (unset: the pack's DSpark drafter)" },
+     .{ .name = "TF_INKLING2_DFLASH2_HOT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0 gives the DFlash2 draft head every vocabulary row; default 1, the 64K hot rows)" },
+     .{ .name = "TF_INKLING2_DFLASH2_CHANCES", .scope = .inkling2, .kind = .size, .max = 2, .forms = "0, 1 or 2 (DFlash2 drafts priced by their calibrated chances: 0 never, 1 a lone stream, 2 every stream; default 1)" },
++    .{ .name = "TF_INKLING2_DFLASH2_VCAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0 sizes DFlash2's shared holds by the last grant and backs off to plain rounds; default 1)" },
+ };
+ 
+ /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 61f5c4c6e..4e7900295 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -225,6 +225,7 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_DFLASH2", .raw = "/models/dflash2", .n = 0 },
+     .{ .name = "TF_INKLING2_DFLASH2_HOT", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_DFLASH2_CHANCES", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_DFLASH2_VCAP", .raw = "0", .n = 0 },
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
+-- 
+2.53.0
+
